@@ -1,3 +1,3 @@
 # two_body_problem
 
-This is my try to reach a two body problem with claude sonnet
+This is my try to biuld a two body problem code with claude sonnet
