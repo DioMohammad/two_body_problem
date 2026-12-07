@@ -1,8 +1,9 @@
 """
-Sentinel-1A LEO Orbit Simulation  —  v2.0.1
+Sentinel-1A LEO Orbit Simulation  —  v2.0.2
 =============================================
 Perturbations: J2 through J6 + Atmospheric Drag (Harris-Priester) + SRP (conical shadow)
 
+v2.0.2: Corrected eclipse crossing counts and computed eclipse fraction from elapsed time.
 v2.0.1: Corrected the acceleration directions of J3, J5, J6 and solar radiation pressure.
 
 Earlier changes:
@@ -141,6 +142,29 @@ def is_in_shadow(R_sat, R_sun, R_earth_radius):
         return 1.0
     else:
         return penumbra_fraction(psi, alpha_earth, alpha_sun)
+
+
+def shadow_event(t, state):
+    """Signed distance squared to the 50% illumination boundary in the LEO shadow model."""
+    position = state[:3]
+    sun = sun_position(t)
+    night_axis = -sun / np.linalg.norm(sun)
+    # The half-lit boundary is at one Earth radius from the axis on the night side.
+    night_projection = max(0.0, np.dot(position, night_axis))
+    return np.dot(position, position) - night_projection**2 - R_EARTH**2
+
+
+def eclipse_statistics(solution):
+    """Return eclipse seconds and the number of illumination transitions inside the run."""
+    boundaries = np.unique(np.r_[solution.t[0], solution.t_events[0], solution.t[-1]])
+    durations = np.diff(boundaries)
+    midpoints = boundaries[:-1] + durations / 2
+    in_eclipse = np.array([
+        shadow_event(time, solution.sol(time)) < 0.0
+        for time in midpoints
+    ], dtype=bool)
+    crossings = np.count_nonzero(in_eclipse[1:] != in_eclipse[:-1])
+    return durations[in_eclipse].sum(), crossings
 
 
 # ──────────────────────────────────────────────────────────
@@ -350,19 +374,6 @@ def main():
     T_seconds = T_days * 86400
     t_span    = (0.0, T_seconds)
 
-    # FIX: shadow_event uses squared distance — no sqrt cusp
-    def shadow_event(t, y):
-        R_s     = y[:3]
-        R_sun   = sun_position(t)
-        r_sat   = np.linalg.norm(R_s)
-        sun_dir = -R_sun / np.linalg.norm(R_sun)
-        proj    = np.dot(R_s, sun_dir)
-        perp2   = max(r_sat**2 - proj**2, 0.0)
-        return perp2 - R_EARTH**2              # zero when perp == R_EARTH
-
-    shadow_event.terminal  = False
-    shadow_event.direction = 0
-
     print(f"\nStarting integration for {T_days} days...")
     t_start = time.time()
 
@@ -373,7 +384,7 @@ def main():
         method       = 'DOP853',
         rtol         = 1e-12,
         atol         = 1e-14,
-        dense_output = False,
+        dense_output = True,
         events       = shadow_event,
     )
 
@@ -418,23 +429,18 @@ def main():
     L_var  = (L_mag.max()-L_mag.min()) /     L_mag.mean()  * 100
     eps_rate = (eps_t[-1]-eps_t[0]) / T_seconds
 
-    nu_arr = np.array([
-        is_in_shadow(R[k], sun_position(t[k]), R_EARTH)
-        for k in range(0, len(t), max(1, len(t)//500))
-    ])
-    eclipse_frac = np.sum(nu_arr < 0.5) / len(nu_arr) * 100
+    eclipse_seconds, n_crossings = eclipse_statistics(sol)
+    eclipse_frac = 100 * eclipse_seconds / (t[-1] - t[0])
 
     alt_sm  = np.convolve(alt, np.ones(max(1,len(t)//5000))/max(1,len(t)//5000), mode='same')
     peaks,_ = find_peaks(alt_sm);  troughs,_ = find_peaks(-alt_sm)
     osc_amp = np.mean(alt_sm[peaks])-np.mean(alt_sm[troughs]) if len(peaks)>0 and len(troughs)>0 else 0
 
     dt_arr = np.diff(t)
-    n_crossings = len(sol.t_events[0]) if sol.t_events is not None and len(sol.t_events)>0 else 0
-    n_orbits_expected  = int(T_seconds / T_orbit[0])
 
     # ── Diagnostic report ─────────────────────
     print(f"\n{'='*57}")
-    print(f"  Sentinel-1A LEO Simulation — Diagnostic Report v2.0.1")
+    print(f"  Sentinel-1A LEO Simulation — Diagnostic Report v2.0.2")
     print(f"{'='*57}")
 
     print(f"\n[INTEGRATION]")
@@ -478,7 +484,7 @@ def main():
     print(f"  RAAN total change : {Omega_unwrap[-1]-Omega_unwrap[0]:+.4f} deg")
     print(f"  Drag energy loss  : {eps_rate:.6e} J/kg/s  ({'OK — negative' if eps_rate<0 else 'WARNING — positive!'})")
     print(f"  Alt. decay (net)  : {alt[0]-alt[-1]:.4f} km over {T_days} days")
-    print(f"  Eclipse fraction  : {eclipse_frac:.2f} %  (sampled, expect ~35%)")
+    print(f"  Eclipse fraction  : {eclipse_frac:.2f} %  (<50% illumination, {eclipse_seconds / 3600:.2f} h)")
 
     print(f"\n[CONSERVATION]")
     print(f"  Spec. energy init : {eps_t[0]:.4f} J/kg")
@@ -496,7 +502,7 @@ def main():
     print(f"  Mean step size    : {dt_arr.mean():.4f} s")
     print(f"  Step size std     : {dt_arr.std():.4f} s")
     print(f"  rtol / atol       : 1e-12 / 1e-14")
-    print(f"  Shadow crossings  : {n_crossings}  (expected ~{n_orbits_expected*2})")
+    print(f"  Shadow crossings  : {n_crossings}  (50% illumination threshold)")
     print(f"{'='*57}\n")
 
     # ── Plots ─────────────────────────────────
@@ -580,7 +586,7 @@ def main():
     ax9.set_title('Specific Mechanical Energy'); ax9.grid(True)
 
     plt.tight_layout()
-    out = 'sentinel1a_orbit_v2.0.1.png'
+    out = 'sentinel1a_orbit_v2.0.2.png'
     plt.savefig(out, dpi=150, bbox_inches='tight')
     print(f"Plot saved to: {out}")
     plt.show()
