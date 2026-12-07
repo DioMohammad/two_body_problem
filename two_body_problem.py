@@ -1,9 +1,11 @@
 """
-Sentinel-1A LEO Orbit Simulation  —  v2.0.0
+Sentinel-1A LEO Orbit Simulation  —  v2.0.1
 =============================================
-Perturbations: J2 + J3 + J4 + Atmospheric Drag (Harris-Priester) + SRP (conical shadow)
+Perturbations: J2 through J6 + Atmospheric Drag (Harris-Priester) + SRP (conical shadow)
 
-All known bugs fixed:
+v2.0.1: Corrected the acceleration directions of J3, J5, J6 and solar radiation pressure.
+
+Earlier changes:
   1. Earth rotation in drag: V_rel = V - omega_Earth x R
   2. Sun radius in meters in shadow model (was km in MATLAB)
   3. Harris-Priester table built once as module-level interpolators
@@ -153,6 +155,8 @@ def satellite_ode(t, state, sat, flags):
     # 1. Two-body gravity
     a_grav = -MU * R / r3
 
+    # Zonal acceleration is the negative gradient of the potential term
+    # U_n = MU * J_n * R_EARTH**n * P_n(z/r) / r**(n+1).
     # 2. J2
     a_J2 = np.zeros(3)
     if flags['J2']:
@@ -164,7 +168,7 @@ def satellite_ode(t, state, sat, flags):
     a_J3 = np.zeros(3)
     if flags['J3']:
         x, y_c, z = R[0], R[1], R[2]
-        f    = (5 * J3 * MU * RE3) / (2 * r**7)
+        f    = (-5 * J3 * MU * RE3) / (2 * r**7)
         term = 3*z - 7*z**3 / r2
         a_J3 = f * np.array([x*term, y_c*term, 6*z**2 - 7*z**4/r2 - 0.6*r2])
 
@@ -185,7 +189,7 @@ def satellite_ode(t, state, sat, flags):
         s   = z / r;  s2 = s**2;  s4 = s2**2
         P5  = (1/8) * s  * (63*s4 - 70*s2 + 15)
         dP5 = (1/8)      * (315*s4 - 210*s2 + 15)
-        C   = MU * J5 * RE5 / r**7
+        C   = -MU * J5 * RE5 / r**7
         a_J5 = C * np.array([
             -(6)*P5*x/r + dP5*(-z*x/r2),
             -(6)*P5*y_c/r + dP5*(-z*y_c/r2),
@@ -199,7 +203,7 @@ def satellite_ode(t, state, sat, flags):
         s   = z / r;  s2 = s**2;  s4 = s2**2;  s6 = s4*s2
         P6  = (1/16) * (231*s6 - 315*s4 + 105*s2 - 5)
         dP6 = (1/16) * (1386*s4*s - 1260*s2*s + 210*s)
-        C   = MU * J6 * RE6 / r**8
+        C   = -MU * J6 * RE6 / r**8
         a_J6 = C * np.array([
             -(7)*P6*x/r + dP6*(-z*x/r2),
             -(7)*P6*y_c/r + dP6*(-z*y_c/r2),
@@ -225,11 +229,11 @@ def satellite_ode(t, state, sat, flags):
     if flags['SRP']:
         nu = is_in_shadow(R, R_sun, R_EARTH)
         if nu > 1e-6:
-            R_sat_sun = R_sun - R
-            r_ss      = np.linalg.norm(R_sat_sun)
-            if r_ss > 0:
+            sun_to_sat = R - R_sun
+            distance_to_sun = np.linalg.norm(sun_to_sat)
+            if distance_to_sun > 0:
                 B_srp = sat['C_R'] * sat['A_SRP'] / sat['m']
-                a_SRP = nu * sat['P_SRP'] * B_srp * (R_sat_sun / r_ss)
+                a_SRP = nu * sat['P_SRP'] * B_srp * (sun_to_sat / distance_to_sun)
 
     return np.concatenate([V, a_grav + a_J2 + a_J3 + a_J4 + a_J5 + a_J6 + a_drag + a_SRP])
 
@@ -430,7 +434,7 @@ def main():
 
     # ── Diagnostic report ─────────────────────
     print(f"\n{'='*57}")
-    print(f"  Sentinel-1A LEO Simulation — Diagnostic Report v2.0")
+    print(f"  Sentinel-1A LEO Simulation — Diagnostic Report v2.0.1")
     print(f"{'='*57}")
 
     print(f"\n[INTEGRATION]")
@@ -576,7 +580,7 @@ def main():
     ax9.set_title('Specific Mechanical Energy'); ax9.grid(True)
 
     plt.tight_layout()
-    out = 'sentinel1a_orbit_v2.0.0.png'
+    out = 'sentinel1a_orbit_v2.0.1.png'
     plt.savefig(out, dpi=150, bbox_inches='tight')
     print(f"Plot saved to: {out}")
     plt.show()
