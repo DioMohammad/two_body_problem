@@ -1,8 +1,9 @@
 """
-Sentinel-1A LEO Orbit Simulation  —  v2.0.2
+Sentinel-1A LEO Orbit Simulation  —  v2.0.3
 =============================================
 Perturbations: J2 through J6 + Atmospheric Drag (Harris-Priester) + SRP (conical shadow)
 
+v2.0.3: Updated the Harris-Priester atmosphere and added an epoch-based J2000 Sun model.
 v2.0.2: Corrected eclipse crossing counts and computed eclipse fraction from elapsed time.
 v2.0.1: Corrected the acceleration directions of J3, J5, J6 and solar radiation pressure.
 
@@ -22,9 +23,12 @@ Earlier changes:
  13. RAAN plotted with np.unwrap (no spike at t=0)
 """
 
+from datetime import datetime, timezone
+from functools import partial
+from math import cos, exp, radians, sin, sqrt
+
 import numpy as np
 from scipy.integrate import solve_ivp
-from scipy.interpolate import interp1d
 from scipy.signal import find_peaks
 import matplotlib.pyplot as plt
 from mpl_toolkits.mplot3d import Axes3D
@@ -42,62 +46,107 @@ J4       = -1.6204e-6
 J5       = -2.2730e-7
 J6       = 5.4068e-7
 RE2, RE3, RE4, RE5, RE6 = R_EARTH**2, R_EARTH**3, R_EARTH**4, R_EARTH**5, R_EARTH**6
+AU = 149_597_870_700.0  # [m]
+WGS84_FLATTENING = 1 / 298.257223563
+WGS84_ECCENTRICITY_SQUARED = WGS84_FLATTENING * (2 - WGS84_FLATTENING)
+
+# Example epoch for the nominal initial elements, near the March equinox.
+DEFAULT_EPOCH_UTC = datetime(2026, 3, 20, 12, tzinfo=timezone.utc)
+_J2000_REFERENCE = datetime(2000, 1, 1, 12, tzinfo=timezone.utc)
+_DEFAULT_EPOCH_DAYS = (DEFAULT_EPOCH_UTC - _J2000_REFERENCE).total_seconds() / 86400.0
 
 # ──────────────────────────────────────────────────────────
 #  HARRIS-PRIESTER ATMOSPHERE TABLE  (built once)
 # ──────────────────────────────────────────────────────────
+# Montenbruck & Gill time-averaged solar activity table, as used in Orekit.
+# Altitude in km, minimum and maximum density in kg/m^3.
+# https://test.orekit.org/site-orekit-7.1/jacoco/org.orekit.forces.drag/HarrisPriester.java.html
 _HP = np.array([
     [100,4.974e-7,4.974e-7],[120,2.490e-8,2.490e-8],[130,8.377e-9,8.710e-9],
     [140,3.899e-9,4.059e-9],[150,2.122e-9,2.215e-9],[160,1.263e-9,1.344e-9],
     [170,8.008e-10,8.758e-10],[180,5.283e-10,6.010e-10],[190,3.617e-10,4.297e-10],
     [200,2.557e-10,3.162e-10],[210,1.839e-10,2.396e-10],[220,1.341e-10,1.853e-10],
     [230,9.949e-11,1.455e-10],[240,7.488e-11,1.157e-10],[250,5.709e-11,9.308e-11],
-    [260,4.403e-11,7.555e-11],[270,3.457e-11,6.240e-11],[280,2.697e-11,5.095e-11],
+    [260,4.403e-11,7.555e-11],[270,3.430e-11,6.182e-11],[280,2.697e-11,5.095e-11],
     [290,2.139e-11,4.226e-11],[300,1.708e-11,3.526e-11],[320,1.099e-11,2.511e-11],
     [340,7.214e-12,1.819e-11],[360,4.824e-12,1.337e-11],[380,3.274e-12,9.955e-12],
     [400,2.249e-12,7.492e-12],[420,1.558e-12,5.684e-12],[440,1.091e-12,4.355e-12],
     [460,7.701e-13,3.362e-12],[480,5.474e-13,2.612e-12],[500,3.916e-13,2.042e-12],
     [520,2.819e-13,1.605e-12],[540,2.042e-13,1.267e-12],[560,1.488e-13,1.005e-12],
     [580,1.092e-13,7.997e-13],[600,8.070e-14,6.390e-13],[620,6.012e-14,5.123e-13],
-    [640,4.519e-14,4.121e-13],[660,3.430e-14,3.325e-13],[680,2.620e-14,2.691e-13],
-    [700,2.043e-14,2.185e-13],[720,1.607e-14,1.779e-13],[740,1.036e-14,1.190e-13],
-    [760,8.496e-15,9.776e-14],[780,7.069e-15,8.059e-14],[800,4.680e-15,5.741e-14],
-    [840,3.200e-15,4.210e-14],[880,2.210e-15,3.130e-14],[920,1.560e-15,2.360e-14],
-    [960,1.150e-15,1.810e-14],[1000,8.770e-16,1.400e-14],
+    [640,4.519e-14,4.121e-13],[660,3.430e-14,3.325e-13],[680,2.632e-14,2.691e-13],
+    [700,2.043e-14,2.185e-13],[720,1.607e-14,1.779e-13],[740,1.281e-14,1.452e-13],
+    [760,1.036e-14,1.190e-13],[780,8.496e-15,9.776e-14],[800,7.069e-15,8.059e-14],
+    [840,4.680e-15,5.741e-14],[880,3.200e-15,4.210e-14],[920,2.210e-15,3.130e-14],
+    [960,1.560e-15,2.360e-14],[1000,1.150e-15,1.810e-14],
 ])
 _hp_alts = _HP[:, 0]
-_interp_rho_min = interp1d(_hp_alts, _HP[:,1], kind='linear', bounds_error=False,
-                            fill_value=(_HP[0,1], _HP[-1,1]))
-_interp_rho_max = interp1d(_hp_alts, _HP[:,2], kind='linear', bounds_error=False,
-                            fill_value=(_HP[0,2], _HP[-1,2]))
+_hp_log_rho_min = np.log(_HP[:, 1])
+_hp_log_rho_max = np.log(_HP[:, 2])
+_HP_BULGE_COS = cos(radians(30.0))
+_HP_BULGE_SIN = sin(radians(30.0))
 
 # ──────────────────────────────────────────────────────────
 #  HELPER FUNCTIONS
 # ──────────────────────────────────────────────────────────
 
-def sun_position(t):
-    """Simplified Sun position in ECI [m]. Circular ecliptic orbit."""
-    AU     = 1.496e11
-    T_year = 365.25 * 86400
-    theta  = 2 * np.pi * t / T_year
-    return AU * np.array([np.cos(theta), np.sin(theta), 0.0])
+def sun_position(t, epoch_days=_DEFAULT_EPOCH_DAYS):
+    """Approximate Earth-to-Sun vector [m] in the fixed J2000 equatorial frame.
+
+    t is elapsed seconds and epoch_days is the start date in days from J2000.
+    Uses the JPL Earth-Moon barycenter approximation (1800–2050). UTC
+    approximates the ephemeris time, and the barycenter approximates Earth.
+    https://ssd.jpl.nasa.gov/planets/approx_pos.html
+    """
+    centuries = (epoch_days + t / 86400.0) / 36525.0
+    semi_major_axis = 1.00000261 + 0.00000562 * centuries  # [AU]
+    eccentricity = 0.01671123 - 0.00004392 * centuries
+    inclination = -0.00001531 - 0.01294668 * centuries  # [deg]
+    mean_longitude = 100.46457166 + 35999.37244981 * centuries
+    perihelion_longitude = 102.93768193 + 0.32327364 * centuries
+
+    mean_anomaly = radians((mean_longitude - perihelion_longitude + 180.0) % 360.0 - 180.0)
+    eccentric_anomaly = mean_anomaly + eccentricity * sin(mean_anomaly)
+    # Two Newton steps suffice for Earth's small eccentricity.
+    for _ in range(2):
+        residual = eccentric_anomaly - eccentricity * sin(eccentric_anomaly) - mean_anomaly
+        eccentric_anomaly -= residual / (1.0 - eccentricity * cos(eccentric_anomaly))
+
+    x_orbit = semi_major_axis * (cos(eccentric_anomaly) - eccentricity)
+    y_orbit = semi_major_axis * sqrt(1.0 - eccentricity**2) * sin(eccentric_anomaly)
+    perihelion = radians(perihelion_longitude)
+    x_node = x_orbit * cos(perihelion) - y_orbit * sin(perihelion)
+    y_node = x_orbit * sin(perihelion) + y_orbit * cos(perihelion)
+    # The fit has a zero ascending-node longitude. Both tilts rotate about x.
+    equatorial_tilt = radians(23.43928 + inclination)
+    return -AU * np.array([x_node, y_node * cos(equatorial_tilt), y_node * sin(equatorial_tilt)])
 
 
 def atmosphere_density(h_km, R_sat, R_sun):
-    """Harris-Priester density [kg/m^3] with diurnal bulge."""
-    rho_min = float(_interp_rho_min(h_km))
-    rho_max = float(_interp_rho_max(h_km))
-    r_sat_n = np.linalg.norm(R_sat)
-    r_sun_n = np.linalg.norm(R_sun)
-    if r_sat_n > 0 and r_sun_n > 0:
-        cos_psi = np.dot(R_sat, R_sun) / (r_sat_n * r_sun_n)
-    else:
-        cos_psi = 0.0
-    if cos_psi > 0:
-        rho = rho_min + (rho_max - rho_min) * ((1 + cos_psi) / 2) ** 2
-    else:
-        rho = rho_min
-    return max(rho, 0.0)
+    """Modified Harris-Priester density [kg/m^3] for mean solar activity."""
+    if h_km < _hp_alts[0]:
+        raise ValueError("Harris-Priester does not cover altitudes below 100 km.")
+    if h_km > _hp_alts[-1]:
+        return 0.0
+
+    # Linear interpolation of log-density gives the reference exponential profile.
+    rho_min = exp(np.interp(h_km, _hp_alts, _hp_log_rho_min))
+    rho_max = exp(np.interp(h_km, _hp_alts, _hp_log_rho_max))
+    norm_product = np.linalg.norm(R_sat) * np.linalg.norm(R_sun)
+    if norm_product == 0.0:
+        return rho_min
+
+    # The density bulge is 30 degrees east of the subsolar direction.
+    x_sun, y_sun, z_sun = R_sun
+    bulge = np.array([
+        x_sun * _HP_BULGE_COS - y_sun * _HP_BULGE_SIN,
+        x_sun * _HP_BULGE_SIN + y_sun * _HP_BULGE_COS,
+        z_sun,
+    ])
+    cos_psi = min(1.0, max(-1.0, np.dot(R_sat, bulge) / norm_product))
+    # cos^4(psi/2), the default Harris-Priester cosine exponent.
+    weight = ((1.0 + cos_psi) / 2.0)**2
+    return rho_min + (rho_max - rho_min) * weight
 
 
 def penumbra_fraction(psi, alpha_earth, alpha_sun):
@@ -144,23 +193,23 @@ def is_in_shadow(R_sat, R_sun, R_earth_radius):
         return penumbra_fraction(psi, alpha_earth, alpha_sun)
 
 
-def shadow_event(t, state):
+def shadow_event(t, state, epoch_days=_DEFAULT_EPOCH_DAYS):
     """Signed distance squared to the 50% illumination boundary in the LEO shadow model."""
     position = state[:3]
-    sun = sun_position(t)
+    sun = sun_position(t, epoch_days)
     night_axis = -sun / np.linalg.norm(sun)
     # The half-lit boundary is at one Earth radius from the axis on the night side.
     night_projection = max(0.0, np.dot(position, night_axis))
     return np.dot(position, position) - night_projection**2 - R_EARTH**2
 
 
-def eclipse_statistics(solution):
+def eclipse_statistics(solution, event=shadow_event):
     """Return eclipse seconds and the number of illumination transitions inside the run."""
     boundaries = np.unique(np.r_[solution.t[0], solution.t_events[0], solution.t[-1]])
     durations = np.diff(boundaries)
     midpoints = boundaries[:-1] + durations / 2
     in_eclipse = np.array([
-        shadow_event(time, solution.sol(time)) < 0.0
+        event(time, solution.sol(time)) < 0.0
         for time in midpoints
     ], dtype=bool)
     crossings = np.count_nonzero(in_eclipse[1:] != in_eclipse[:-1])
@@ -171,7 +220,7 @@ def eclipse_statistics(solution):
 #  ODE
 # ──────────────────────────────────────────────────────────
 
-def satellite_ode(t, state, sat, flags):
+def satellite_ode(t, state, sat, flags, epoch_days=_DEFAULT_EPOCH_DAYS):
     R = state[:3];  V = state[3:]
     r  = np.linalg.norm(R)
     r2 = r * r;     r3 = r2 * r
@@ -235,12 +284,16 @@ def satellite_ode(t, state, sat, flags):
         ])
 
     # Sun position — computed once, shared by drag and SRP
-    R_sun = sun_position(t)
+    R_sun = sun_position(t, epoch_days)
 
     # 5. Atmospheric drag  (FIX: Earth rotation in V_rel)
     a_drag = np.zeros(3)
     if flags['drag']:
-        h_km  = (r - R_EARTH) / 1e3
+        # Radial height above the WGS-84 ellipsoid approximates geodetic altitude.
+        cos_latitude_squared = 1.0 - (R[2] / r)**2
+        e2 = WGS84_ECCENTRICITY_SQUARED
+        surface_radius = R_EARTH * sqrt((1.0 - e2) / (1.0 - e2 * cos_latitude_squared))
+        h_km = (r - surface_radius) / 1e3
         rho   = atmosphere_density(h_km, R, R_sun)
         V_rel = V - np.cross(np.array([0., 0., OMEGA_E]), R)
         v_rel = np.linalg.norm(V_rel)
@@ -257,7 +310,8 @@ def satellite_ode(t, state, sat, flags):
             distance_to_sun = np.linalg.norm(sun_to_sat)
             if distance_to_sun > 0:
                 B_srp = sat['C_R'] * sat['A_SRP'] / sat['m']
-                a_SRP = nu * sat['P_SRP'] * B_srp * (sun_to_sat / distance_to_sun)
+                pressure = sat['P_SRP'] * (AU / distance_to_sun)**2
+                a_SRP = nu * pressure * B_srp * (sun_to_sat / distance_to_sun)
 
     return np.concatenate([V, a_grav + a_J2 + a_J3 + a_J4 + a_J5 + a_J6 + a_drag + a_SRP])
 
@@ -317,13 +371,19 @@ def batch_rv2oe(R_arr, V_arr):
 #  MAIN
 # ──────────────────────────────────────────────────────────
 
-def main():
+def main(epoch_utc=DEFAULT_EPOCH_UTC):
+    if epoch_utc.utcoffset() is None:
+        raise ValueError("Set the simulation epoch with an explicit UTC offset.")
+    epoch_utc = epoch_utc.astimezone(timezone.utc)
+    epoch_days = (epoch_utc - _J2000_REFERENCE).total_seconds() / 86400.0
+    shadow_at_epoch = partial(shadow_event, epoch_days=epoch_days)
+
     sat = {'m': 2300.0, 'A_drag': 30.0, 'C_D': 2.2,
-           'A_SRP': 30.0, 'C_R': 1.3, 'P_SRP': 4.56e-6}
+           'A_SRP': 30.0, 'C_R': 1.3, 'P_SRP': 4.56e-6}  # P_SRP is defined at 1 AU.
 
     flags = {'J2': True, 'J3': True, 'J4': True, 'J5': True, 'J6': True, 'drag': True, 'SRP': True}
 
-    # Initial orbital elements — Sentinel-1A nominal
+    # Nominal Sentinel-1A-like elements in the fixed J2000 equatorial frame.
     a_0     = R_EARTH + 693e3
     e_0     = 0.0001
     inc_0   = np.radians(98.18)
@@ -354,7 +414,7 @@ def main():
     print(f"  {'-'*66}")
     for name, f in test_cases.items():
         s = solve_ivp(
-            fun    = lambda t, y, f=f: satellite_ode(t, y, sat, f),
+            fun    = lambda t, y, f=f: satellite_ode(t, y, sat, f, epoch_days),
             t_span = (0, 7*86400), y0=y0,
             method='DOP853', rtol=1e-10, atol=1e-12,
         )
@@ -378,14 +438,14 @@ def main():
     t_start = time.time()
 
     sol = solve_ivp(
-        fun          = lambda t, y: satellite_ode(t, y, sat, flags),
+        fun          = lambda t, y: satellite_ode(t, y, sat, flags, epoch_days),
         t_span       = t_span,
         y0           = y0,
         method       = 'DOP853',
         rtol         = 1e-12,
         atol         = 1e-14,
         dense_output = True,
-        events       = shadow_event,
+        events       = shadow_at_epoch,
     )
 
     elapsed = time.time() - t_start
@@ -429,7 +489,7 @@ def main():
     L_var  = (L_mag.max()-L_mag.min()) /     L_mag.mean()  * 100
     eps_rate = (eps_t[-1]-eps_t[0]) / T_seconds
 
-    eclipse_seconds, n_crossings = eclipse_statistics(sol)
+    eclipse_seconds, n_crossings = eclipse_statistics(sol, shadow_at_epoch)
     eclipse_frac = 100 * eclipse_seconds / (t[-1] - t[0])
 
     alt_sm  = np.convolve(alt, np.ones(max(1,len(t)//5000))/max(1,len(t)//5000), mode='same')
@@ -440,10 +500,12 @@ def main():
 
     # ── Diagnostic report ─────────────────────
     print(f"\n{'='*57}")
-    print(f"  Sentinel-1A LEO Simulation — Diagnostic Report v2.0.2")
+    print(f"  Sentinel-1A LEO Simulation — Diagnostic Report v2.0.3")
     print(f"{'='*57}")
 
     print(f"\n[INTEGRATION]")
+    print(f"  Epoch (UTC)       : {epoch_utc.isoformat()}")
+    print("  Reference frame  : J2000 equatorial")
     print(f"  Duration          : {T_days} days  ({T_seconds:.0f} s)")
     print(f"  Total ODE steps   : {len(sol.t):,}")
     print(f"  Avg step size     : {T_seconds/len(sol.t):.2f} s")
@@ -586,7 +648,7 @@ def main():
     ax9.set_title('Specific Mechanical Energy'); ax9.grid(True)
 
     plt.tight_layout()
-    out = 'sentinel1a_orbit_v2.0.2.png'
+    out = 'sentinel1a_orbit_v2.0.3.png'
     plt.savefig(out, dpi=150, bbox_inches='tight')
     print(f"Plot saved to: {out}")
     plt.show()
