@@ -1,3 +1,64 @@
-# two_body_problem
+# Two-Body Orbit Simulator
 
-This is my try to biuld a two body problem code with claude sonnet
+A Python simulator for a spacecraft in low Earth orbit. It integrates the Cartesian state for a nominal Sentinel-1A-like orbit in the fixed J2000 equatorial frame. The initial implementation was developed with assistance from Claude Sonnet.
+
+## Run locally
+
+Use Python 3 with NumPy, SciPy, and Matplotlib.
+
+```bash
+git clone https://github.com/DioMohammad/two_body_problem.git
+cd two_body_problem
+```
+
+**Linux and macOS**
+
+```bash
+python3 -m venv .venv
+.venv/bin/python -m pip install numpy scipy matplotlib
+.venv/bin/python two_body_problem.py
+```
+
+**Windows PowerShell**
+
+```powershell
+py -3 -m venv .venv
+.\.venv\Scripts\python.exe -m pip install numpy scipy matplotlib
+.\.venv\Scripts\python.exe two_body_problem.py
+```
+
+The default run prints a 7-day comparison of individual perturbations, then propagates the full model for 30 days. It writes and displays `sentinel1a_orbit_v2.0.3.png`, which includes a 3D trajectory and time histories of altitude, speed, orbital elements, and specific energy. The terminal report includes the initial and final orbital states and the fraction of time with modeled illumination below 50%.
+
+## Orbit and force model
+
+- Central Earth gravity and zonal harmonics `J2` through `J6`.
+- Atmospheric drag relative to a co-rotating atmosphere. The modified Harris–Priester density model uses a table for mean solar activity over 100–1,000 km. [Harris–Priester reference](https://test.orekit.org/site-orekit-7.1/jacoco/org.orekit.forces.drag/HarrisPriester.java.html)
+- Distance-dependent solar radiation pressure with a conical shadow model. The Sun vector uses the JPL Earth–Moon barycenter approximation in J2000. [JPL solar position model](https://ssd.jpl.nasa.gov/planets/approx_pos.html)
+- Adaptive integration with SciPy's DOP853 solver.
+
+The default initial semimajor axis is 7,071.137 km, the eccentricity is 0.0001, and the inclination is 98.18°. The default epoch is 20 March 2026 at 12:00 UTC. Orbital elements in the report are osculating and include short-period variations.
+
+## Configuration
+
+The simulation settings are in the Python script. [two_body_problem.py](two_body_problem.py)
+
+| Setting | What it controls |
+| --- | --- |
+| `DEFAULT_EPOCH_UTC` | Simulation start date and time used by the Sun and eclipse models |
+| `a_0`, `e_0`, `inc_0`, `Omega_0`, `omega_0`, `nu_0` | Initial Keplerian elements in `main()` |
+| `sat` | Spacecraft mass, drag and radiation-pressure areas, and coefficients |
+| `flags` | Perturbations included in the main propagation |
+| `T_days` | Duration of the main propagation |
+
+## Version history
+
+| Version | Changes |
+| --- | --- |
+| [2.0.0](https://github.com/DioMohammad/two_body_problem/commit/6ac09dbe42716d0f3f7f2882c32bece4af4f06cc) | Imported the original release as the baseline for the nominal Sentinel-1A simulation. |
+| [2.0.1](https://github.com/DioMohammad/two_body_problem/commit/8b4606efc6f1b5750949d7cc8a4959f22219d3af) | Corrected the direction of the `J3`, `J5`, and `J6` accelerations and solar radiation pressure. |
+| [2.0.2](https://github.com/DioMohammad/two_body_problem/commit/e963d854e76429129e347ea1261074de8ef14834) | Restricted shadow crossings to the night side and calculated eclipse fraction from elapsed time. |
+| [2.0.3](https://github.com/DioMohammad/two_body_problem/commit/77b269c599b88e5f9935a47d2ad7fd018abb9a8b) | Corrected the Harris–Priester atmosphere and added an epoch-based J2000 Sun model with distance-dependent radiation pressure. |
+
+## License
+
+GNU General Public License, version 3. See [LICENSE](LICENSE).
