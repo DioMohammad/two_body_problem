@@ -1,0 +1,586 @@
+"""
+Sentinel-1A LEO Orbit Simulation  —  v2.0.0
+=============================================
+Perturbations: J2 + J3 + J4 + Atmospheric Drag (Harris-Priester) + SRP (conical shadow)
+
+All known bugs fixed:
+  1. Earth rotation in drag: V_rel = V - omega_Earth x R
+  2. Sun radius in meters in shadow model (was km in MATLAB)
+  3. Harris-Priester table built once as module-level interpolators
+  4. sun_position() called once per ODE step (shared by drag & SRP)
+  5. Standard mu constant (no G*M floating-point loss)
+  6. Variable 'y' shadowing eliminated (renamed y_c)
+  7. Shadow geometry fixed (perpendicular distance method)
+  8. penumbra_fraction: smooth linear transition (no sqrt cusp)
+  9. shadow_event: squared-distance comparison (no sqrt, no cusp)
+ 10. ICs reverted to original (e=0.0001, omega=0) — frozen orbit formula was wrong
+ 11. Isolation test uses mean over last orbit (not biased final point)
+ 12. All plots downsampled uniformly to avoid black fills
+ 13. RAAN plotted with np.unwrap (no spike at t=0)
+"""
+
+import numpy as np
+from scipy.integrate import solve_ivp
+from scipy.interpolate import interp1d
+from scipy.signal import find_peaks
+import matplotlib.pyplot as plt
+from mpl_toolkits.mplot3d import Axes3D
+import time
+
+# ──────────────────────────────────────────────────────────
+#  PHYSICAL CONSTANTS
+# ──────────────────────────────────────────────────────────
+MU       = 3.986004418e14      # [m^3/s^2]  standard gravitational parameter
+R_EARTH  = 6378.137e3          # [m]        Earth equatorial radius
+OMEGA_E  = 7.2921150e-5        # [rad/s]    Earth rotation rate
+J2       = 1.0826269e-3
+J3       = -2.5323e-6
+J4       = -1.6204e-6
+J5       = -2.2730e-7
+J6       = 5.4068e-7
+RE2, RE3, RE4, RE5, RE6 = R_EARTH**2, R_EARTH**3, R_EARTH**4, R_EARTH**5, R_EARTH**6
+
+# ──────────────────────────────────────────────────────────
+#  HARRIS-PRIESTER ATMOSPHERE TABLE  (built once)
+# ──────────────────────────────────────────────────────────
+_HP = np.array([
+    [100,4.974e-7,4.974e-7],[120,2.490e-8,2.490e-8],[130,8.377e-9,8.710e-9],
+    [140,3.899e-9,4.059e-9],[150,2.122e-9,2.215e-9],[160,1.263e-9,1.344e-9],
+    [170,8.008e-10,8.758e-10],[180,5.283e-10,6.010e-10],[190,3.617e-10,4.297e-10],
+    [200,2.557e-10,3.162e-10],[210,1.839e-10,2.396e-10],[220,1.341e-10,1.853e-10],
+    [230,9.949e-11,1.455e-10],[240,7.488e-11,1.157e-10],[250,5.709e-11,9.308e-11],
+    [260,4.403e-11,7.555e-11],[270,3.457e-11,6.240e-11],[280,2.697e-11,5.095e-11],
+    [290,2.139e-11,4.226e-11],[300,1.708e-11,3.526e-11],[320,1.099e-11,2.511e-11],
+    [340,7.214e-12,1.819e-11],[360,4.824e-12,1.337e-11],[380,3.274e-12,9.955e-12],
+    [400,2.249e-12,7.492e-12],[420,1.558e-12,5.684e-12],[440,1.091e-12,4.355e-12],
+    [460,7.701e-13,3.362e-12],[480,5.474e-13,2.612e-12],[500,3.916e-13,2.042e-12],
+    [520,2.819e-13,1.605e-12],[540,2.042e-13,1.267e-12],[560,1.488e-13,1.005e-12],
+    [580,1.092e-13,7.997e-13],[600,8.070e-14,6.390e-13],[620,6.012e-14,5.123e-13],
+    [640,4.519e-14,4.121e-13],[660,3.430e-14,3.325e-13],[680,2.620e-14,2.691e-13],
+    [700,2.043e-14,2.185e-13],[720,1.607e-14,1.779e-13],[740,1.036e-14,1.190e-13],
+    [760,8.496e-15,9.776e-14],[780,7.069e-15,8.059e-14],[800,4.680e-15,5.741e-14],
+    [840,3.200e-15,4.210e-14],[880,2.210e-15,3.130e-14],[920,1.560e-15,2.360e-14],
+    [960,1.150e-15,1.810e-14],[1000,8.770e-16,1.400e-14],
+])
+_hp_alts = _HP[:, 0]
+_interp_rho_min = interp1d(_hp_alts, _HP[:,1], kind='linear', bounds_error=False,
+                            fill_value=(_HP[0,1], _HP[-1,1]))
+_interp_rho_max = interp1d(_hp_alts, _HP[:,2], kind='linear', bounds_error=False,
+                            fill_value=(_HP[0,2], _HP[-1,2]))
+
+# ──────────────────────────────────────────────────────────
+#  HELPER FUNCTIONS
+# ──────────────────────────────────────────────────────────
+
+def sun_position(t):
+    """Simplified Sun position in ECI [m]. Circular ecliptic orbit."""
+    AU     = 1.496e11
+    T_year = 365.25 * 86400
+    theta  = 2 * np.pi * t / T_year
+    return AU * np.array([np.cos(theta), np.sin(theta), 0.0])
+
+
+def atmosphere_density(h_km, R_sat, R_sun):
+    """Harris-Priester density [kg/m^3] with diurnal bulge."""
+    rho_min = float(_interp_rho_min(h_km))
+    rho_max = float(_interp_rho_max(h_km))
+    r_sat_n = np.linalg.norm(R_sat)
+    r_sun_n = np.linalg.norm(R_sun)
+    if r_sat_n > 0 and r_sun_n > 0:
+        cos_psi = np.dot(R_sat, R_sun) / (r_sat_n * r_sun_n)
+    else:
+        cos_psi = 0.0
+    if cos_psi > 0:
+        rho = rho_min + (rho_max - rho_min) * ((1 + cos_psi) / 2) ** 2
+    else:
+        rho = rho_min
+    return max(rho, 0.0)
+
+
+def penumbra_fraction(psi, alpha_earth, alpha_sun):
+    """
+    Smooth linear shadow fraction across penumbra band.
+    FIX: replaces sqrt-based geometric overlap (caused ODE step cusps).
+    """
+    c, a, b = psi, alpha_earth, alpha_sun
+    if c >= a + b:
+        return 1.0
+    if c <= abs(a - b):
+        return 0.0
+    return float(np.clip((c - (a - b)) / (2 * b), 0.0, 1.0))
+
+
+def is_in_shadow(R_sat, R_sun, R_earth_radius):
+    """
+    Conical shadow model. Returns nu: 0=umbra, (0,1)=penumbra, 1=sunlit.
+    FIX: uses perpendicular-distance geometry (not dot-product sign).
+    FIX: Sun radius in meters.
+    """
+    R_SUN_RADIUS = 6.96e8   # [m]
+
+    r_sat   = np.linalg.norm(R_sat)
+    r_sun   = np.linalg.norm(R_sun)
+    sun_dir = -R_sun / r_sun                     # unit vector Sun → Earth
+
+    proj = np.dot(R_sat, sun_dir)
+    if proj < 0:
+        return 1.0                               # satellite on sunlit side
+
+    perp2 = max(r_sat**2 - proj**2, 0.0)        # FIX: no sqrt here
+    perp  = np.sqrt(perp2)
+
+    alpha_sun   = np.arcsin(np.clip(R_SUN_RADIUS   / r_sun,     -1, 1))
+    alpha_earth = np.arcsin(np.clip(R_earth_radius / r_sat,     -1, 1))
+    psi         = np.arcsin(np.clip(perp           / r_sat,     -1, 1))
+
+    if psi < alpha_earth - alpha_sun:
+        return 0.0
+    elif psi > alpha_earth + alpha_sun:
+        return 1.0
+    else:
+        return penumbra_fraction(psi, alpha_earth, alpha_sun)
+
+
+# ──────────────────────────────────────────────────────────
+#  ODE
+# ──────────────────────────────────────────────────────────
+
+def satellite_ode(t, state, sat, flags):
+    R = state[:3];  V = state[3:]
+    r  = np.linalg.norm(R)
+    r2 = r * r;     r3 = r2 * r
+
+    # 1. Two-body gravity
+    a_grav = -MU * R / r3
+
+    # 2. J2
+    a_J2 = np.zeros(3)
+    if flags['J2']:
+        z      = R[2];  zr2 = (z/r)**2
+        f      = 1.5 * J2 * MU * RE2 / r**5
+        a_J2   = f * np.array([R[0]*(5*zr2-1), R[1]*(5*zr2-1), R[2]*(5*zr2-3)])
+
+    # 3. J3
+    a_J3 = np.zeros(3)
+    if flags['J3']:
+        x, y_c, z = R[0], R[1], R[2]
+        f    = (5 * J3 * MU * RE3) / (2 * r**7)
+        term = 3*z - 7*z**3 / r2
+        a_J3 = f * np.array([x*term, y_c*term, 6*z**2 - 7*z**4/r2 - 0.6*r2])
+
+    # 4. J4
+    a_J4 = np.zeros(3)
+    if flags['J4']:
+        x, y_c, z = R[0], R[1], R[2]
+        eta = z/r;  eta2 = eta**2;  eta4 = eta**4
+        f   = (5/8) * J4 * MU * RE4 / r**7
+        a_J4 = f * np.array([x*(3-42*eta2+63*eta4),
+                              y_c*(3-42*eta2+63*eta4),
+                              z*(15-70*eta2+63*eta4)])
+
+    # 5. J5
+    a_J5 = np.zeros(3)
+    if flags.get('J5', False):
+        x, y_c, z = R[0], R[1], R[2]
+        s   = z / r;  s2 = s**2;  s4 = s2**2
+        P5  = (1/8) * s  * (63*s4 - 70*s2 + 15)
+        dP5 = (1/8)      * (315*s4 - 210*s2 + 15)
+        C   = MU * J5 * RE5 / r**7
+        a_J5 = C * np.array([
+            -(6)*P5*x/r + dP5*(-z*x/r2),
+            -(6)*P5*y_c/r + dP5*(-z*y_c/r2),
+            -(6)*P5*z/r + dP5*(1 - z**2/r2),
+        ])
+
+    # 6. J6
+    a_J6 = np.zeros(3)
+    if flags.get('J6', False):
+        x, y_c, z = R[0], R[1], R[2]
+        s   = z / r;  s2 = s**2;  s4 = s2**2;  s6 = s4*s2
+        P6  = (1/16) * (231*s6 - 315*s4 + 105*s2 - 5)
+        dP6 = (1/16) * (1386*s4*s - 1260*s2*s + 210*s)
+        C   = MU * J6 * RE6 / r**8
+        a_J6 = C * np.array([
+            -(7)*P6*x/r + dP6*(-z*x/r2),
+            -(7)*P6*y_c/r + dP6*(-z*y_c/r2),
+            -(7)*P6*z/r + dP6*(1 - z**2/r2),
+        ])
+
+    # Sun position — computed once, shared by drag and SRP
+    R_sun = sun_position(t)
+
+    # 5. Atmospheric drag  (FIX: Earth rotation in V_rel)
+    a_drag = np.zeros(3)
+    if flags['drag']:
+        h_km  = (r - R_EARTH) / 1e3
+        rho   = atmosphere_density(h_km, R, R_sun)
+        V_rel = V - np.cross(np.array([0., 0., OMEGA_E]), R)
+        v_rel = np.linalg.norm(V_rel)
+        if v_rel > 0 and rho > 0:
+            B      = sat['C_D'] * sat['A_drag'] / sat['m']
+            a_drag = -0.5 * B * rho * v_rel * V_rel
+
+    # 6. Solar radiation pressure
+    a_SRP = np.zeros(3)
+    if flags['SRP']:
+        nu = is_in_shadow(R, R_sun, R_EARTH)
+        if nu > 1e-6:
+            R_sat_sun = R_sun - R
+            r_ss      = np.linalg.norm(R_sat_sun)
+            if r_ss > 0:
+                B_srp = sat['C_R'] * sat['A_SRP'] / sat['m']
+                a_SRP = nu * sat['P_SRP'] * B_srp * (R_sat_sun / r_ss)
+
+    return np.concatenate([V, a_grav + a_J2 + a_J3 + a_J4 + a_J5 + a_J6 + a_drag + a_SRP])
+
+
+# ──────────────────────────────────────────────────────────
+#  ORBITAL ELEMENT CONVERSIONS
+# ──────────────────────────────────────────────────────────
+
+def oe2rv(a, e, inc, Omega, omega, nu):
+    p     = a * (1 - e**2)
+    r     = p / (1 + e * np.cos(nu))
+    R_pqw = r  * np.array([np.cos(nu), np.sin(nu), 0.0])
+    V_pqw = np.sqrt(MU/p) * np.array([-np.sin(nu), e+np.cos(nu), 0.0])
+    cO,sO = np.cos(Omega), np.sin(Omega)
+    ci,si = np.cos(inc),   np.sin(inc)
+    cw,sw = np.cos(omega),  np.sin(omega)
+    Q = np.array([
+        [ cO*cw - sO*sw*ci,  -cO*sw - sO*cw*ci,  sO*si],
+        [ sO*cw + cO*sw*ci,  -sO*sw + cO*cw*ci, -cO*si],
+        [ sw*si,               cw*si,              ci   ],
+    ])
+    return Q @ R_pqw, Q @ V_pqw
+
+
+def rv2oe(R, V):
+    r  = np.linalg.norm(R);  v = np.linalg.norm(V)
+    H  = np.cross(R, V);     h = np.linalg.norm(H)
+    N  = np.cross([0,0,1], H); n = np.linalg.norm(N)
+    Ev = ((v**2 - MU/r)*R - np.dot(R,V)*V) / MU
+    e  = np.linalg.norm(Ev)
+    eps = v**2/2 - MU/r
+    a   = -MU/(2*eps) if abs(e-1) > 1e-10 else np.inf
+    inc = np.arccos(np.clip(H[2]/h, -1, 1))
+    if n > 1e-10:
+        Omega = np.arccos(np.clip(N[0]/n, -1, 1))
+        if N[1] < 0: Omega = 2*np.pi - Omega
+    else:
+        Omega = 0.0
+    if n > 1e-10 and e > 1e-10:
+        omega = np.arccos(np.clip(np.dot(N,Ev)/(n*e), -1, 1))
+        if Ev[2] < 0: omega = 2*np.pi - omega
+    else:
+        omega = 0.0
+    if e > 1e-10:
+        nu = np.arccos(np.clip(np.dot(Ev,R)/(e*r), -1, 1))
+        if np.dot(R,V) < 0: nu = 2*np.pi - nu
+    else:
+        nu = 0.0
+    return np.array([a, e, inc, Omega, omega, nu])
+
+
+def batch_rv2oe(R_arr, V_arr):
+    return np.array([rv2oe(R_arr[k], V_arr[k]) for k in range(len(R_arr))])
+
+
+# ──────────────────────────────────────────────────────────
+#  MAIN
+# ──────────────────────────────────────────────────────────
+
+def main():
+    sat = {'m': 2300.0, 'A_drag': 30.0, 'C_D': 2.2,
+           'A_SRP': 30.0, 'C_R': 1.3, 'P_SRP': 4.56e-6}
+
+    flags = {'J2': True, 'J3': True, 'J4': True, 'J5': True, 'J6': True, 'drag': True, 'SRP': True}
+
+    # Initial orbital elements — Sentinel-1A nominal
+    a_0     = R_EARTH + 693e3
+    e_0     = 0.0001
+    inc_0   = np.radians(98.18)
+    Omega_0 = np.radians(0.0)
+    omega_0 = np.radians(0.0)
+    nu_0    = np.radians(0.0)
+
+    R0, V0 = oe2rv(a_0, e_0, inc_0, Omega_0, omega_0, nu_0)
+    y0     = np.concatenate([R0, V0])
+
+    # ── Perturbation isolation (7-day quick runs) ──────────
+    print("Running 7-day isolation tests...")
+    test_cases = {
+        'J2_only' : {'J2':True,  'J3':False,  'J4':False,  'J5':False,  'J6':False,  'drag':False,  'SRP':False},
+        'J2+J3'   : {'J2':True,  'J3':True,   'J4':False,  'J5':False,  'J6':False,  'drag':False,  'SRP':False},
+        'J2+J4'   : {'J2':True,  'J3':False,  'J4':True,   'J5':False,  'J6':False,  'drag':False,  'SRP':False},
+        'J2+J5'   : {'J2':True,  'J3':False,  'J4':False,  'J5':True,   'J6':False,  'drag':False,  'SRP':False},
+        'J2+J6'   : {'J2':True,  'J3':False,  'J4':False,  'J5':False,  'J6':True,   'drag':False,  'SRP':False},
+        'J2+drag' : {'J2':True,  'J3':False,  'J4':False,  'J5':False,  'J6':False,  'drag':True,   'SRP':False},
+        'J2+SRP'  : {'J2':True,  'J3':False,  'J4':False,  'J5':False,  'J6':False,  'drag':False,  'SRP':True },
+        'all'     : {'J2':True,  'J3':True,   'J4':True,   'J5':True,   'J6':True,   'drag':True,   'SRP':True },
+    }
+    a_0_km = a_0 / 1e3
+    peri_0 = a_0_km * (1 - e_0) - R_EARTH/1e3
+
+    print(f"\n[PERTURBATION ISOLATION — 7 days]")
+    print(f"  {'Case':<12} {'e_mean':>12} {'e_change':>12} {'a_decay[km]':>12} {'peri_drop[km]':>14}")
+    print(f"  {'-'*66}")
+    for name, f in test_cases.items():
+        s = solve_ivp(
+            fun    = lambda t, y, f=f: satellite_ode(t, y, sat, f),
+            t_span = (0, 7*86400), y0=y0,
+            method='DOP853', rtol=1e-10, atol=1e-12,
+        )
+        n_pts  = len(s.t)
+        # FIX: average over last full orbit (~1/60 of 7-day run) to remove oscillation bias
+        tail   = max(10, n_pts // 60)
+        R_t    = s.y[:3, -tail:].T;  V_t = s.y[3:, -tail:].T
+        oe_t   = np.array([rv2oe(R_t[k], V_t[k]) for k in range(tail)])
+        a_mean = np.mean(oe_t[:, 0]) / 1e3
+        e_mean = np.mean(oe_t[:, 1])
+        peri_f = a_mean * (1 - e_mean) - R_EARTH/1e3
+        print(f"  {name:<12} {e_mean:>12.8f} {e_mean-e_0:>+12.8f} "
+              f"{a_0_km-a_mean:>12.4f} {peri_0-peri_f:>14.4f}")
+
+    # ── Main 30-day integration ────────────────
+    T_days    = 30
+    T_seconds = T_days * 86400
+    t_span    = (0.0, T_seconds)
+
+    # FIX: shadow_event uses squared distance — no sqrt cusp
+    def shadow_event(t, y):
+        R_s     = y[:3]
+        R_sun   = sun_position(t)
+        r_sat   = np.linalg.norm(R_s)
+        sun_dir = -R_sun / np.linalg.norm(R_sun)
+        proj    = np.dot(R_s, sun_dir)
+        perp2   = max(r_sat**2 - proj**2, 0.0)
+        return perp2 - R_EARTH**2              # zero when perp == R_EARTH
+
+    shadow_event.terminal  = False
+    shadow_event.direction = 0
+
+    print(f"\nStarting integration for {T_days} days...")
+    t_start = time.time()
+
+    sol = solve_ivp(
+        fun          = lambda t, y: satellite_ode(t, y, sat, flags),
+        t_span       = t_span,
+        y0           = y0,
+        method       = 'DOP853',
+        rtol         = 1e-12,
+        atol         = 1e-14,
+        dense_output = False,
+        events       = shadow_event,
+    )
+
+    elapsed = time.time() - t_start
+    print(f"Integration complete in {elapsed:.2f} seconds.")
+    print(f"Total steps: {len(sol.t):,}")
+    if not sol.success:
+        print(f"WARNING: {sol.message}")
+
+    # ── Extract ───────────────────────────────
+    t      = sol.t
+    R      = sol.y[:3].T
+    V      = sol.y[3:].T
+    r_mag  = np.linalg.norm(R, axis=1)
+    v_mag  = np.linalg.norm(V, axis=1)
+    alt    = (r_mag - R_EARTH) / 1e3
+
+    m      = sat['m']
+    E_tot  = 0.5*m*v_mag**2 - MU*m/r_mag
+    L      = np.cross(R, m*V)
+    L_mag  = np.linalg.norm(L, axis=1)
+    eps_t  = 0.5*v_mag**2 - MU/r_mag      # specific mechanical energy [J/kg]
+
+    print("Computing orbital elements...")
+    OE      = batch_rv2oe(R, V)
+    a_t     = OE[:,0]/1e3
+    e_t     = OE[:,1]
+    i_t     = np.degrees(OE[:,2])
+    Omega_t = np.degrees(OE[:,3])
+    omega_t = np.degrees(OE[:,4])
+    M_t     = np.degrees(OE[:,5])
+    u_t     = (omega_t + M_t) % 360
+
+    T_orbit      = 2*np.pi*np.sqrt((a_t*1e3)**3/MU)
+    Omega_unwrap = np.unwrap(np.radians(Omega_t)) * 180/np.pi
+    raan_rate    = (Omega_unwrap[-1] - Omega_unwrap[0]) / T_days
+
+    r_peri = a_t*(1-e_t) - R_EARTH/1e3
+    r_apo  = a_t*(1+e_t) - R_EARTH/1e3
+
+    E_var  = (E_tot.max()-E_tot.min()) / abs(E_tot.mean()) * 100
+    L_var  = (L_mag.max()-L_mag.min()) /     L_mag.mean()  * 100
+    eps_rate = (eps_t[-1]-eps_t[0]) / T_seconds
+
+    nu_arr = np.array([
+        is_in_shadow(R[k], sun_position(t[k]), R_EARTH)
+        for k in range(0, len(t), max(1, len(t)//500))
+    ])
+    eclipse_frac = np.sum(nu_arr < 0.5) / len(nu_arr) * 100
+
+    alt_sm  = np.convolve(alt, np.ones(max(1,len(t)//5000))/max(1,len(t)//5000), mode='same')
+    peaks,_ = find_peaks(alt_sm);  troughs,_ = find_peaks(-alt_sm)
+    osc_amp = np.mean(alt_sm[peaks])-np.mean(alt_sm[troughs]) if len(peaks)>0 and len(troughs)>0 else 0
+
+    dt_arr = np.diff(t)
+    n_crossings = len(sol.t_events[0]) if sol.t_events is not None and len(sol.t_events)>0 else 0
+    n_orbits_expected  = int(T_seconds / T_orbit[0])
+
+    # ── Diagnostic report ─────────────────────
+    print(f"\n{'='*57}")
+    print(f"  Sentinel-1A LEO Simulation — Diagnostic Report v2.0")
+    print(f"{'='*57}")
+
+    print(f"\n[INTEGRATION]")
+    print(f"  Duration          : {T_days} days  ({T_seconds:.0f} s)")
+    print(f"  Total ODE steps   : {len(sol.t):,}")
+    print(f"  Avg step size     : {T_seconds/len(sol.t):.2f} s")
+    print(f"  ODE success       : {sol.success}  |  {sol.message}")
+
+    print(f"\n[INITIAL STATE]")
+    print(f"  Position ECI [km] : [{R[0,0]/1e3:.2f}, {R[0,1]/1e3:.2f}, {R[0,2]/1e3:.2f}]")
+    print(f"  Velocity ECI [m/s]: [{V[0,0]:.4f}, {V[0,1]:.4f}, {V[0,2]:.4f}]")
+    print(f"  Altitude          : {alt[0]:.4f} km")
+    print(f"  Speed             : {v_mag[0]:.4f} m/s")
+    print(f"  Semi-major axis   : {a_t[0]:.4f} km")
+    print(f"  Eccentricity      : {e_t[0]:.8f}")
+    print(f"  Inclination       : {i_t[0]:.6f} deg")
+    print(f"  RAAN (Ω)          : {Omega_t[0]:.6f} deg")
+    print(f"  Arg. of perigee(ω): {omega_t[0]:.6f} deg")
+    print(f"  Orbital period    : {T_orbit[0]:.2f} s  ({T_orbit[0]/60:.2f} min)")
+
+    print(f"\n[FINAL STATE]")
+    print(f"  Altitude          : {alt[-1]:.4f} km")
+    print(f"  Speed             : {v_mag[-1]:.4f} m/s")
+    print(f"  Semi-major axis   : {a_t[-1]:.4f} km")
+    print(f"  Eccentricity      : {e_t[-1]:.8f}")
+    print(f"  Inclination       : {i_t[-1]:.6f} deg")
+    print(f"  RAAN (Ω)          : {Omega_t[-1]:.6f} deg")
+    print(f"  Orbital period    : {T_orbit[-1]:.2f} s  ({T_orbit[-1]/60:.2f} min)")
+
+    print(f"\n[ORBITAL VARIATION  (min / max / Δ final-initial)]")
+    print(f"  Altitude [km]     : {alt.min():.3f} / {alt.max():.3f} / Δ{alt[-1]-alt[0]:.3f}")
+    print(f"  Semi-major [km]   : {a_t.min():.3f} / {a_t.max():.3f} / Δ{a_t[-1]-a_t[0]:.3f}")
+    print(f"  Eccentricity      : {e_t.min():.8f} / {e_t.max():.8f} / Δ{e_t[-1]-e_t[0]:.8f}")
+    print(f"  Inclination [deg] : {i_t.min():.6f} / {i_t.max():.6f} / Δ{i_t[-1]-i_t[0]:.6f}")
+    print(f"  Perigee alt [km]  : {r_peri.min():.3f} / {r_peri.max():.3f} / Δ{r_peri[-1]-r_peri[0]:.3f}")
+    print(f"  Apogee alt [km]   : {r_apo.min():.3f} / {r_apo.max():.3f} / Δ{r_apo[-1]-r_apo[0]:.3f}")
+    print(f"  Oscillation amp.  : {osc_amp:.3f} km")
+
+    print(f"\n[PERTURBATION EFFECTS]")
+    print(f"  RAAN drift        : {raan_rate:+.6f} deg/day  (theory SSO: +0.9856)")
+    print(f"  RAAN total change : {Omega_unwrap[-1]-Omega_unwrap[0]:+.4f} deg")
+    print(f"  Drag energy loss  : {eps_rate:.6e} J/kg/s  ({'OK — negative' if eps_rate<0 else 'WARNING — positive!'})")
+    print(f"  Alt. decay (net)  : {alt[0]-alt[-1]:.4f} km over {T_days} days")
+    print(f"  Eclipse fraction  : {eclipse_frac:.2f} %  (sampled, expect ~35%)")
+
+    print(f"\n[CONSERVATION]")
+    print(f"  Spec. energy init : {eps_t[0]:.4f} J/kg")
+    print(f"  Spec. energy final: {eps_t[-1]:.4f} J/kg")
+    print(f"  Spec. energy Δ    : {eps_t[-1]-eps_t[0]:.4f} J/kg  ({(eps_t[-1]-eps_t[0])/abs(eps_t[0])*100:.6f} %)")
+    print(f"  Total energy var. : {E_tot.max()-E_tot.min():.6e} J  ({E_var:.6e} %)")
+    print(f"  Ang. mom. var.    : {L_mag.max()-L_mag.min():.6e} kg·m²/s  ({L_var:.6e} %)")
+
+    print(f"\n[NUMERICAL QUALITY]")
+    print(f"  Min step size     : {dt_arr.min():.6e} s")
+    print(f"  Steps under 1s    : {np.sum(dt_arr < 1)}  "
+          f"({'OK — event bisection' if np.sum(dt_arr<1) < 20 else 'WARNING'})")
+    print(f"  Steps under 10s   : {np.sum(dt_arr < 10)}")
+    print(f"  Max step size     : {dt_arr.max():.4f} s")
+    print(f"  Mean step size    : {dt_arr.mean():.4f} s")
+    print(f"  Step size std     : {dt_arr.std():.4f} s")
+    print(f"  rtol / atol       : 1e-12 / 1e-14")
+    print(f"  Shadow crossings  : {n_crossings}  (expected ~{n_orbits_expected*2})")
+    print(f"{'='*57}\n")
+
+    # ── Plots ─────────────────────────────────
+    t_days = t / 86400
+
+    # FIX: uniform downsampling for all dense plots
+    step   = max(1, len(t) // 3000)
+    tp     = t_days[::step]
+    altp   = alt[::step]
+    vp     = v_mag[::step]
+    ap     = a_t[::step]
+    ep     = e_t[::step]
+    ip     = i_t[::step]
+    Op     = Omega_unwrap[::step]   # FIX: use unwrapped RAAN
+    up     = u_t[::step]
+    epsp   = eps_t[::step]
+
+    flag_str = f"J2={flags['J2']}, J3={flags['J3']}, Drag={flags['drag']}, SRP={flags['SRP']}"
+    fig = plt.figure(figsize=(16, 10))
+    fig.suptitle(f"Sentinel-1A Orbit — {T_days} days  ({flag_str})", fontsize=13)
+
+    # 1 — 3D trajectory (no downsampling needed — lw handles it)
+    ax1 = fig.add_subplot(3, 3, 1, projection='3d')
+    ax1.plot(R[:,0]/1e3, R[:,1]/1e3, R[:,2]/1e3, 'b', lw=0.3)
+    u_s, v_s = np.mgrid[0:2*np.pi:40j, 0:np.pi:20j]
+    ax1.plot_surface(R_EARTH/1e3*np.cos(u_s)*np.sin(v_s),
+                     R_EARTH/1e3*np.sin(u_s)*np.sin(v_s),
+                     R_EARTH/1e3*np.cos(v_s),
+                     color='cyan', alpha=0.25, linewidth=0)
+    ax1.scatter(*R[0]/1e3,  color='green', s=40, zorder=5, label='Start')
+    ax1.scatter(*R[-1]/1e3, color='red',   s=40, zorder=5, label='End')
+    ax1.set_xlabel('X [km]'); ax1.set_ylabel('Y [km]'); ax1.set_zlabel('Z [km]')
+    ax1.set_title('3D Trajectory'); ax1.legend(fontsize=7)
+
+    # 2 — Altitude
+    ax2 = fig.add_subplot(3, 3, 2)
+    ax2.plot(tp, altp, 'b', lw=0.8)
+    ax2.set_xlabel('Time [days]'); ax2.set_ylabel('Altitude [km]')
+    ax2.set_title('Altitude vs Time'); ax2.grid(True)
+
+    # 3 — Speed
+    ax3 = fig.add_subplot(3, 3, 3)
+    ax3.plot(tp, vp, 'r', lw=0.8)
+    ax3.set_xlabel('Time [days]'); ax3.set_ylabel('Speed [m/s]')
+    ax3.set_title('Speed vs Time'); ax3.grid(True)
+
+    # 4 — Semi-major axis
+    ax4 = fig.add_subplot(3, 3, 4)
+    ax4.plot(tp, ap, 'k', lw=0.8)
+    ax4.set_xlabel('Time [days]'); ax4.set_ylabel('Semi-major axis [km]')
+    ax4.set_title('Semi-major Axis Decay'); ax4.grid(True)
+
+    # 5 — Eccentricity
+    ax5 = fig.add_subplot(3, 3, 5)
+    ax5.plot(tp, ep, 'm', lw=0.8)
+    ax5.set_xlabel('Time [days]'); ax5.set_ylabel('Eccentricity')
+    ax5.set_title('Eccentricity Evolution'); ax5.grid(True)
+
+    # 6 — Inclination
+    ax6 = fig.add_subplot(3, 3, 6)
+    ax6.plot(tp, ip, 'g', lw=0.8)
+    ax6.set_xlabel('Time [days]'); ax6.set_ylabel('Inclination [deg]')
+    ax6.set_title('Inclination Evolution'); ax6.grid(True)
+
+    # 7 — RAAN (unwrapped, no spike)
+    ax7 = fig.add_subplot(3, 3, 7)
+    ax7.plot(tp, Op, 'c', lw=0.8)
+    ax7.set_xlabel('Time [days]'); ax7.set_ylabel('RAAN [deg]')
+    ax7.set_title('RAAN (Ω) — unwrapped'); ax7.grid(True)
+
+    # 8 — Argument of latitude (singularity-free)
+    ax8 = fig.add_subplot(3, 3, 8)
+    ax8.plot(tp, up, color=(0.8, 0.4, 0), lw=0.8)
+    ax8.set_xlabel('Time [days]'); ax8.set_ylabel('Arg. of Latitude [deg]')
+    ax8.set_title('Argument of Latitude (u = ω+M)'); ax8.grid(True)
+
+    # 9 — Specific mechanical energy (should decrease monotonically with drag)
+    ax9 = fig.add_subplot(3, 3, 9)
+    ax9.plot(tp, epsp/1e6, color=(0.5, 0, 0.5), lw=0.8)
+    ax9.set_xlabel('Time [days]'); ax9.set_ylabel('Specific Energy [MJ/kg]')
+    ax9.set_title('Specific Mechanical Energy'); ax9.grid(True)
+
+    plt.tight_layout()
+    out = 'sentinel1a_orbit_v2.0.0.png'
+    plt.savefig(out, dpi=150, bbox_inches='tight')
+    print(f"Plot saved to: {out}")
+    plt.show()
+
+
+if __name__ == '__main__':
+    main()
