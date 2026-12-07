@@ -1,6 +1,6 @@
 # Two-Body Orbit Simulator
 
-A Python simulator for a spacecraft in low Earth orbit. It integrates the Cartesian state for a nominal Sentinel-1A-like orbit in the fixed J2000 equatorial frame. The initial implementation was developed with assistance from Claude Sonnet.
+A Python simulator for a spacecraft in low Earth orbit. It integrates the Cartesian state for a nominal Sentinel-1A-like orbit in the fixed J2000 equatorial frame.
 
 ## Run locally
 
