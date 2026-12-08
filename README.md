@@ -27,7 +27,7 @@ py -3 -m venv .venv
 .\.venv\Scripts\python.exe two_body_problem.py
 ```
 
-The default run prints a 7-day comparison of individual perturbations, then propagates the full model for 30 days. It writes and displays `sentinel1a_orbit_v2.0.3.png`, which includes a 3D trajectory and time histories of altitude, speed, orbital elements, and specific energy. The terminal report includes the initial and final orbital states and the fraction of time with modeled illumination below 50%.
+The default run prints a 7-day comparison of individual perturbations, then propagates the full model for 30 days. It writes and displays `sentinel1a_orbit_v2.0.4.png`, which includes a 3D trajectory and time histories of altitude, speed, orbital elements, and specific energy. The terminal report includes the initial and final orbital states and the fraction of time with modeled illumination below 50%. It also compares time averages over the first and last complete revolutions and reports specific drag and solar radiation pressure work. The energy residual measures the difference between the change in mechanical energy and the sum of those work terms.
 
 ## Orbit and force model
 
@@ -58,6 +58,7 @@ The simulation settings are in the Python script. [two_body_problem.py](two_body
 | [2.0.1](https://github.com/DioMohammad/two_body_problem/commit/8b4606efc6f1b5750949d7cc8a4959f22219d3af) | Corrected the direction of the `J3`, `J5`, and `J6` accelerations and solar radiation pressure. |
 | [2.0.2](https://github.com/DioMohammad/two_body_problem/commit/e963d854e76429129e347ea1261074de8ef14834) | Restricted shadow crossings to the night side and calculated eclipse fraction from elapsed time. |
 | [2.0.3](https://github.com/DioMohammad/two_body_problem/commit/77b269c599b88e5f9935a47d2ad7fd018abb9a8b) | Corrected the Harris–Priester atmosphere and added an epoch-based J2000 Sun model with distance-dependent radiation pressure. |
+| [2.0.4](https://github.com/DioMohammad/two_body_problem/commit/f9277b6a2071f0df1961f0a2603639be1862495d) | Compared complete-orbit averages and reported the separate work of drag and solar radiation pressure. |
 
 ## License
 
