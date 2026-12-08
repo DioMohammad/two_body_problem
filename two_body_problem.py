@@ -1,8 +1,9 @@
 """
-Sentinel-1A LEO Orbit Simulation  —  v2.0.5
+Sentinel-1A LEO Orbit Simulation  —  v2.0.6
 =============================================
 Perturbations: J2 through J6 + Atmospheric Drag (Harris-Priester) + SRP (conical shadow)
 
+v2.0.6: Added validated JSON settings and a separate Sentinel-1A reference comparison.
 v2.0.5: Preserved orbital phase in circular and equatorial element conversions.
 v2.0.4: Compared complete-orbit averages and reported the specific work of drag and SRP.
 v2.0.3: Updated the Harris-Priester atmosphere and added an epoch-based J2000 Sun model.
@@ -25,7 +26,7 @@ Earlier changes:
  13. RAAN plotted with np.unwrap (no spike at t=0)
 """
 
-from datetime import datetime, timezone
+import argparse
 from functools import partial
 from math import asin, cos, exp, radians, sin, sqrt
 
@@ -35,6 +36,8 @@ from scipy.signal import find_peaks
 import matplotlib.pyplot as plt
 from mpl_toolkits.mplot3d import Axes3D
 import time
+
+from orbit_config import DEFAULT_EPOCH_UTC, J2000_REFERENCE, SECONDS_PER_DAY, epoch_offset_days, load_config
 
 # ──────────────────────────────────────────────────────────
 #  PHYSICAL CONSTANTS
@@ -53,10 +56,9 @@ R_SUN_RADIUS = 6.96e8  # [m]
 WGS84_FLATTENING = 1 / 298.257223563
 WGS84_ECCENTRICITY_SQUARED = WGS84_FLATTENING * (2 - WGS84_FLATTENING)
 
-# Example epoch for the nominal initial elements, near the March equinox.
-DEFAULT_EPOCH_UTC = datetime(2026, 3, 20, 12, tzinfo=timezone.utc)
-_J2000_REFERENCE = datetime(2000, 1, 1, 12, tzinfo=timezone.utc)
-_DEFAULT_EPOCH_DAYS = (DEFAULT_EPOCH_UTC - _J2000_REFERENCE).total_seconds() / 86400.0
+# Epoch for calls that use the default nominal scenario.
+_J2000_REFERENCE = J2000_REFERENCE
+_DEFAULT_EPOCH_DAYS = (DEFAULT_EPOCH_UTC - J2000_REFERENCE).total_seconds() / SECONDS_PER_DAY
 
 # ──────────────────────────────────────────────────────────
 #  HARRIS-PRIESTER ATMOSPHERE TABLE  (built once)
@@ -481,87 +483,88 @@ def nonconservative_work(solution, sat, flags, epoch_days, shadow_contacts):
 #  MAIN
 # ──────────────────────────────────────────────────────────
 
-def main(epoch_utc=DEFAULT_EPOCH_UTC):
-    if epoch_utc.utcoffset() is None:
-        raise ValueError("Set the simulation epoch with an explicit UTC offset.")
-    epoch_utc = epoch_utc.astimezone(timezone.utc)
-    epoch_days = (epoch_utc - _J2000_REFERENCE).total_seconds() / 86400.0
-    shadow_at_epoch = partial(shadow_event, epoch_days=epoch_days)
-    umbra_contact = partial(shadow_at_epoch, contact=-1)
-    sunlight_contact = partial(shadow_at_epoch, contact=1)
+def propagate(initial_state, duration_seconds, sat, flags, epoch_days, rtol, atol, events=()):
+    """Integrate a complete trajectory, raising on failed or partial runs."""
+    solution = solve_ivp(
+        fun=lambda t, y: satellite_ode(t, y, sat, flags, epoch_days),
+        t_span=(0.0, duration_seconds),
+        y0=initial_state,
+        method="DOP853",
+        rtol=rtol,
+        atol=atol,
+        dense_output=True,
+        events=events,
+    )
+    if not solution.success or solution.status != 0 or solution.t[-1] != duration_seconds:
+        raise RuntimeError(f"Propagation stopped at {solution.t[-1]:.6g} s: {solution.message}")
+    if not np.all(np.isfinite(solution.y)):
+        raise RuntimeError("The solver returned nonfinite position or velocity states.")
+    return solution
 
-    sat = {'m': 2300.0, 'A_drag': 30.0, 'C_D': 2.2,
-           'A_SRP': 30.0, 'C_R': 1.3, 'P_SRP': 4.56e-6}  # P_SRP is defined at 1 AU.
 
-    flags = {'J2': True, 'J3': True, 'J4': True, 'J5': True, 'J6': True, 'drag': True, 'SRP': True}
+def run_isolation(initial_state, sat, flags, epoch_days, days, solver, orbit_event):
+    """Print the changes between complete-orbit averages for each force case."""
+    j2_only = dict.fromkeys(flags, False) | {"J2": True}
+    cases = {"J2_only": j2_only}
+    cases.update({f"J2+{force}": j2_only | {force: True}
+                  for force in flags if force != "J2"})
+    cases["all"] = flags
 
-    # Nominal Sentinel-1A-like elements in the fixed J2000 equatorial frame.
-    a_0     = R_EARTH + 693e3
-    e_0     = 0.0001
-    inc_0   = np.radians(98.18)
-    Omega_0 = np.radians(0.0)
-    omega_0 = np.radians(0.0)
-    nu_0    = np.radians(0.0)
-
-    R0, V0 = oe2rv(a_0, e_0, inc_0, Omega_0, omega_0, nu_0)
-    y0     = np.concatenate([R0, V0])
-    orbit_event = make_orbit_event(R0, V0)
-
-    # ── Perturbation isolation (7-day quick runs) ──────────
-    print("Running 7-day isolation tests...")
-    test_cases = {
-        'J2_only' : {'J2':True,  'J3':False,  'J4':False,  'J5':False,  'J6':False,  'drag':False,  'SRP':False},
-        'J2+J3'   : {'J2':True,  'J3':True,   'J4':False,  'J5':False,  'J6':False,  'drag':False,  'SRP':False},
-        'J2+J4'   : {'J2':True,  'J3':False,  'J4':True,   'J5':False,  'J6':False,  'drag':False,  'SRP':False},
-        'J2+J5'   : {'J2':True,  'J3':False,  'J4':False,  'J5':True,   'J6':False,  'drag':False,  'SRP':False},
-        'J2+J6'   : {'J2':True,  'J3':False,  'J4':False,  'J5':False,  'J6':True,   'drag':False,  'SRP':False},
-        'J2+drag' : {'J2':True,  'J3':False,  'J4':False,  'J5':False,  'J6':False,  'drag':True,   'SRP':False},
-        'J2+SRP'  : {'J2':True,  'J3':False,  'J4':False,  'J5':False,  'J6':False,  'drag':False,  'SRP':True },
-        'all'     : {'J2':True,  'J3':True,   'J4':True,   'J5':True,   'J6':True,   'drag':True,   'SRP':True },
-    }
-    print("\n[PERTURBATION ISOLATION — 7 days, first vs. last complete orbit]")
+    print(f"\n[PERTURBATION ISOLATION — {days:g} days, first vs. last complete orbit]")
     print(f"  {'Case':<12} {'Δe_mean':>12} {'Δa_mean[km]':>14} {'Δperi_mean[km]':>16}")
-    for name, f in test_cases.items():
-        s = solve_ivp(
-            fun    = lambda t, y, f=f: satellite_ode(t, y, sat, f, epoch_days),
-            t_span = (0, 7*86400), y0=y0,
-            method='DOP853', rtol=1e-10, atol=1e-12,
-            dense_output=True, events=orbit_event,
-        )
-        if not s.success:
-            print(f"  {name:<12} Solver failed: {s.message}")
-            continue
-        change = orbit_mean_change(s, s.t_events[0])
+    for name, forces in cases.items():
+        try:
+            solution = propagate(
+                initial_state, days * SECONDS_PER_DAY, sat, forces, epoch_days,
+                max(solver["rtol"], 1e-10), max(solver["atol"], 1e-12), events=orbit_event,
+            )
+        except (RuntimeError, ValueError) as exc:
+            raise RuntimeError(f"Isolation case {name} failed: {exc}") from exc
+        change = orbit_mean_change(solution, solution.t_events[0])
         if change is None:
             print(f"  {name:<12} Fewer than two complete orbits")
             continue
         a_change, e_change, perigee_change, _ = change
         print(f"  {name:<12} {e_change:>+12.8f} {a_change / 1e3:>+14.6f} {perigee_change / 1e3:>+16.6f}")
 
-    # ── Main 30-day integration ────────────────
-    T_days    = 30
-    T_seconds = T_days * 86400
-    t_span    = (0.0, T_seconds)
 
-    print(f"\nStarting integration for {T_days} days...")
+def main(epoch_utc=None, *, config_path=None, make_plot=True):
+    config = load_config(config_path, epoch_utc)
+    epoch_utc = config["epoch_utc"]
+    T_days = config["duration_days"]
+    T_seconds = T_days * SECONDS_PER_DAY
+    epoch_days = epoch_offset_days(epoch_utc, T_seconds)
+    sat = config["spacecraft"]
+    flags = config["perturbations"]
+    solver = config["solver"]
+
+    orbit = config["orbit"]
+    a_0 = orbit["semi_major_axis_km"] * 1e3
+    e_0 = orbit["eccentricity"]
+    # The spherical Earth used by the orbital report bounds the input orbit.
+    if not np.isfinite(a_0) or a_0 * (1.0 - e_0) <= R_EARTH:
+        raise ValueError("The orbit's perigee must be above the Earth's equatorial radius.")
+    angles = np.radians([orbit["inclination_deg"], orbit["raan_deg"],
+                         orbit["argument_of_perigee_deg"], orbit["true_anomaly_deg"]])
+    R0, V0 = oe2rv(a_0, e_0, *angles)
+    y0 = np.concatenate([R0, V0])
+    orbit_event = make_orbit_event(R0, V0)
+    shadow_at_epoch = partial(shadow_event, epoch_days=epoch_days)
+    umbra_contact = partial(shadow_at_epoch, contact=-1)
+    sunlight_contact = partial(shadow_at_epoch, contact=1)
+
+    if config["isolation_days"] > 0:
+        run_isolation(y0, sat, flags, epoch_days, config["isolation_days"], solver, orbit_event)
+
+    print(f"\nStarting integration for {T_days:g} days...")
     t_start = time.time()
-
-    sol = solve_ivp(
-        fun          = lambda t, y: satellite_ode(t, y, sat, flags, epoch_days),
-        t_span       = t_span,
-        y0           = y0,
-        method       = 'DOP853',
-        rtol         = 1e-12,
-        atol         = 1e-14,
-        dense_output = True,
-        events       = (shadow_at_epoch, orbit_event, umbra_contact, sunlight_contact),
+    sol = propagate(
+        y0, T_seconds, sat, flags, epoch_days, **solver,
+        events=(shadow_at_epoch, orbit_event, umbra_contact, sunlight_contact),
     )
-
     elapsed = time.time() - t_start
     print(f"Integration complete in {elapsed:.2f} seconds.")
-    print(f"Total steps: {len(sol.t):,}")
-    if not sol.success:
-        print(f"WARNING: {sol.message}")
+    print(f"Total time points: {len(sol.t):,}")
 
     # ── Extract ───────────────────────────────
     t      = sol.t
@@ -612,13 +615,13 @@ def main(epoch_utc=DEFAULT_EPOCH_UTC):
 
     # ── Diagnostic report ─────────────────────
     print(f"\n{'='*57}")
-    print(f"  Sentinel-1A LEO Simulation — Diagnostic Report v2.0.5")
+    print(f"  Sentinel-1A LEO Simulation — Diagnostic Report v2.0.6")
     print(f"{'='*57}")
 
     print(f"\n[INTEGRATION]")
     print(f"  Epoch (UTC)       : {epoch_utc.isoformat()}")
     print("  Reference frame  : J2000 equatorial")
-    print(f"  Duration          : {T_days} days  ({T_seconds:.0f} s)")
+    print(f"  Duration          : {T_days:g} days  ({T_seconds:.0f} s)")
     print(f"  Total ODE steps   : {len(sol.t):,}")
     print(f"  Avg step size     : {T_seconds/len(sol.t):.2f} s")
     print(f"  ODE success       : {sol.success}  |  {sol.message}")
@@ -685,9 +688,12 @@ def main(epoch_utc=DEFAULT_EPOCH_UTC):
     print(f"  Max step size     : {dt_arr.max():.4f} s")
     print(f"  Mean step size    : {dt_arr.mean():.4f} s")
     print(f"  Step size std     : {dt_arr.std():.4f} s")
-    print(f"  rtol / atol       : 1e-12 / 1e-14")
+    print(f"  rtol / atol       : {solver['rtol']:.3g} / {solver['atol']:.3g}")
     print(f"  Shadow crossings  : {n_crossings}  (50% illumination threshold)")
     print(f"{'='*57}\n")
+
+    if not make_plot:
+        return
 
     # ── Plots ─────────────────────────────────
     t_days = t / 86400
@@ -706,7 +712,7 @@ def main(epoch_utc=DEFAULT_EPOCH_UTC):
 
     flag_str = f"J2={flags['J2']}, J3={flags['J3']}, Drag={flags['drag']}, SRP={flags['SRP']}"
     fig = plt.figure(figsize=(16, 10))
-    fig.suptitle(f"Sentinel-1A Orbit — {T_days} days  ({flag_str})", fontsize=13)
+    fig.suptitle(f"Sentinel-1A Orbit — {T_days:g} days  ({flag_str})", fontsize=13)
 
     # 1 — 3D trajectory (no downsampling needed — lw handles it)
     ax1 = fig.add_subplot(3, 3, 1, projection='3d')
@@ -770,11 +776,22 @@ def main(epoch_utc=DEFAULT_EPOCH_UTC):
     ax9.set_title('Specific Mechanical Energy'); ax9.grid(True)
 
     plt.tight_layout()
-    out = 'sentinel1a_orbit_v2.0.5.png'
+    out = 'sentinel1a_orbit_v2.0.6.png'
     plt.savefig(out, dpi=150, bbox_inches='tight')
     print(f"Plot saved to: {out}")
     plt.show()
 
 
+def cli():
+    parser = argparse.ArgumentParser(description="Propagate a bound Earth orbit.")
+    parser.add_argument("--config", type=str, help="Path to a JSON configuration file.")
+    parser.add_argument("--no-plot", action="store_true", help="Run without saving or displaying a plot.")
+    args = parser.parse_args()
+    try:
+        main(config_path=args.config, make_plot=not args.no_plot)
+    except (OSError, ValueError, RuntimeError) as exc:
+        parser.exit(1, f"Simulation error: {exc}\n")
+
+
 if __name__ == '__main__':
-    main()
+    cli()

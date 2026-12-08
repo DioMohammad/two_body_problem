@@ -1,0 +1,111 @@
+"""Configuration loading and validation for the orbit simulator."""
+
+from datetime import datetime, timezone
+import json
+from math import isfinite
+from pathlib import Path
+from sys import float_info
+
+
+SECONDS_PER_DAY = 86400.0
+J2000_REFERENCE = datetime(2000, 1, 1, 12, tzinfo=timezone.utc)
+DEFAULT_EPOCH_UTC = datetime(2026, 3, 20, 12, tzinfo=timezone.utc)
+
+_DEFAULT_CONFIG = {
+    "epoch_utc": DEFAULT_EPOCH_UTC.isoformat(),
+    "duration_days": 30.0,
+    "isolation_days": 7.0,
+    "orbit": {
+        "semi_major_axis_km": 7071.137,
+        "eccentricity": 0.0001,
+        "inclination_deg": 98.18,
+        "raan_deg": 0.0,
+        "argument_of_perigee_deg": 0.0,
+        "true_anomaly_deg": 0.0,
+    },
+    "spacecraft": {
+        "m": 2300.0,
+        "A_drag": 30.0,
+        "C_D": 2.2,
+        "A_SRP": 30.0,
+        "C_R": 1.3,
+        "P_SRP": 4.56e-6,
+    },
+    "perturbations": dict.fromkeys(("J2", "J3", "J4", "J5", "J6", "drag", "SRP"), True),
+    "solver": {"rtol": 1e-12, "atol": 1e-14},
+}
+
+
+def _merge_config(defaults, overrides, prefix=""):
+    if not isinstance(overrides, dict):
+        raise ValueError(f"{prefix or 'Configuration'} must be a JSON object.")
+    unknown = overrides.keys() - defaults.keys()
+    if unknown:
+        raise ValueError(f"Unknown settings: {', '.join(prefix + key for key in sorted(unknown))}")
+
+    merged = {}
+    for key, default in defaults.items():
+        name = prefix + key
+        value = overrides.get(key, {} if isinstance(default, dict) else default)
+        if isinstance(default, dict):
+            value = _merge_config(default, value, name + ".")
+        elif type(default) is float:
+            try:
+                valid = type(value) in (int, float) and isfinite(value)
+            except OverflowError:
+                valid = False
+            if not valid:
+                raise ValueError(f"{name} must be a finite JSON number.")
+        elif type(value) is not type(default):
+            raise ValueError(f"{name} must be a {type(default).__name__}.")
+        merged[key] = value
+    return merged
+
+
+def epoch_offset_days(epoch, duration_seconds):
+    """Validate a UTC epoch and the run's coverage in the JPL Sun model."""
+    if not isinstance(epoch, datetime) or epoch.utcoffset() is None:
+        raise ValueError("epoch_utc needs an ISO 8601 date-time with a UTC offset.")
+    epoch = epoch.astimezone(timezone.utc)
+    first = datetime(1800, 1, 1, tzinfo=timezone.utc)
+    last = datetime(2051, 1, 1, tzinfo=timezone.utc)
+    if not isfinite(duration_seconds) or duration_seconds <= 0:
+        raise ValueError("The simulation duration must be positive and finite.")
+    if not first <= epoch < last or duration_seconds >= (last - epoch).total_seconds():
+        raise ValueError("The simulation interval must lie within the Sun model's 1800–2050 range.")
+    return (epoch - J2000_REFERENCE).total_seconds() / SECONDS_PER_DAY
+
+
+def load_config(path=None, epoch_utc=None):
+    """Merge a partial JSON configuration with the built-in scenario."""
+    overrides = {} if path is None else json.loads(Path(path).read_text(encoding="utf-8"))
+    config = _merge_config(_DEFAULT_CONFIG, overrides)
+    if epoch_utc is None:
+        try:
+            epoch_utc = datetime.fromisoformat(config["epoch_utc"].replace("Z", "+00:00"))
+        except ValueError as exc:
+            raise ValueError("epoch_utc needs an ISO 8601 date-time with a UTC offset.") from exc
+
+    duration = config["duration_days"]
+    isolation = config["isolation_days"]
+    if duration <= 0 or isolation < 0:
+        raise ValueError("duration_days must be positive and isolation_days must be nonnegative.")
+    epoch_offset_days(epoch_utc, max(duration, isolation) * SECONDS_PER_DAY)
+    config["epoch_utc"] = epoch_utc.astimezone(timezone.utc)
+
+    orbit = config["orbit"]
+    if orbit["semi_major_axis_km"] <= 0 or not 0 <= orbit["eccentricity"] < 1:
+        raise ValueError("A bound orbit needs semi_major_axis_km > 0 and 0 <= eccentricity < 1.")
+    if not 0 <= orbit["inclination_deg"] <= 180:
+        raise ValueError("inclination_deg must be between 0 and 180.")
+
+    spacecraft = config["spacecraft"]
+    if spacecraft["m"] <= 0:
+        raise ValueError("spacecraft.m must be positive.")
+    if any(value < 0 for key, value in spacecraft.items() if key != "m"):
+        raise ValueError("Spacecraft areas, force coefficients, and reference pressure must be nonnegative.")
+
+    solver = config["solver"]
+    if not 100 * float_info.epsilon <= solver["rtol"] < 1 or solver["atol"] <= 0:
+        raise ValueError("Use 100 × machine epsilon <= solver.rtol < 1 and solver.atol > 0.")
+    return config
