@@ -4,7 +4,7 @@ A Python simulator for a spacecraft in low Earth orbit. It integrates the Cartes
 
 ## Run locally
 
-Use Python 3 with NumPy, SciPy, and Matplotlib.
+Use Python 3 with NumPy, SciPy, Matplotlib, and Astropy.
 
 ```bash
 git clone https://github.com/DioMohammad/two_body_problem.git
@@ -15,7 +15,7 @@ cd two_body_problem
 
 ```bash
 python3 -m venv .venv
-.venv/bin/python -m pip install numpy scipy matplotlib
+.venv/bin/python -m pip install numpy scipy matplotlib astropy
 .venv/bin/python two_body_problem.py
 ```
 
@@ -23,15 +23,16 @@ python3 -m venv .venv
 
 ```powershell
 py -3 -m venv .venv
-.\.venv\Scripts\python.exe -m pip install numpy scipy matplotlib
+.\.venv\Scripts\python.exe -m pip install numpy scipy matplotlib astropy
 .\.venv\Scripts\python.exe two_body_problem.py
 ```
 
-The default run prints a 7-day comparison of individual perturbations, then propagates the full model for 30 days. It writes and displays `sentinel1a_orbit_v2.0.6.png`, which includes a 3D trajectory and time histories of altitude, speed, orbital elements, and specific energy. The terminal report includes the initial and final orbital states and the fraction of time with modeled illumination below 50%. It also compares time averages over the first and last complete revolutions and reports specific drag and solar radiation pressure work. The energy residual measures the difference between the change in mechanical energy and the sum of those work terms.
+The default run prints a 7-day comparison of zonal perturbations and the configured full model, then continues with full-model propagation for 30 days. It writes and displays `sentinel1a_orbit_v2.0.7.png`, which includes a 3D trajectory and time histories of altitude, speed, orbital elements, and specific energy. The terminal report includes the initial and final orbital states and the fraction of time with modeled illumination below 50%. It also compares time averages over the first and last complete revolutions. The energy budget accounts for drag, solar radiation pressure, and work associated with the rotating gravity field when EGM2008 is selected.
 
 ## Orbit and force model
 
-- Central Earth gravity and zonal harmonics `J2` through `J6`.
+- The default `egm2008` field uses all spherical harmonic terms through degree and order 20. The propagator uses IERS Earth orientation to evaluate gravitational acceleration in the terrestrial frame and rotate it back to the inertial frame. The coefficient subset is bundled with its source. [ICGEM gravity model catalog](https://icgem.gfz.de/tom_longtime)
+- The `zonal` option uses central gravity and selected zonal harmonics `J2` through `J6`.
 - Atmospheric drag relative to a co-rotating atmosphere. The modified Harris–Priester density model uses a table for mean solar activity over 100–1,000 km. [Harris–Priester reference](https://test.orekit.org/site-orekit-7.1/jacoco/org.orekit.forces.drag/HarrisPriester.java.html)
 - Distance-dependent solar radiation pressure with a conical shadow model. The Sun vector uses the JPL Earth–Moon barycenter approximation in J2000. [JPL solar position model](https://ssd.jpl.nasa.gov/planets/approx_pos.html)
 - Adaptive integration with SciPy's DOP853 solver.
@@ -49,6 +50,7 @@ The simulator uses built-in defaults when run with no arguments. Save a partial 
   "epoch_utc": "2026-03-20T12:00:00Z",
   "duration_days": 1,
   "isolation_days": 0,
+  "gravity_model": "egm2008",
   "orbit": { "inclination_deg": 98.18 },
   "spacecraft": { "m": 2300 },
   "perturbations": { "drag": false },
@@ -68,8 +70,11 @@ python two_body_problem.py --config orbit.json --no-plot
 | `duration_days`, `isolation_days` | Main run and force-isolation durations. Set `isolation_days` to `0` to skip isolation runs. |
 | `orbit` | `semi_major_axis_km`, `eccentricity`, `inclination_deg`, `raan_deg`, `argument_of_perigee_deg`, and `true_anomaly_deg` |
 | `spacecraft` | Mass `m` in kg, areas `A_drag` and `A_SRP` in m², coefficients `C_D` and `C_R`, and reference pressure `P_SRP` at 1 AU in N/m² |
-| `perturbations` | Boolean switches for `J2` through `J6`, `drag`, and `SRP` |
+| `gravity_model` | `egm2008` for the rotating degree/order 20 field, or `zonal` for the J2–J6 field |
+| `perturbations` | Boolean switches for `drag` and `SRP`. The zonal model also supports individual `J2` through `J6` switches. |
 | `solver` | Relative tolerance `rtol` and absolute tolerance `atol` for DOP853 |
+
+Existing JSON files that specify individual zonal switches select `zonal` if `gravity_model` is omitted. EGM2008 uses the bundled Astropy IERS data offline and requires those data to cover the run's dates. Update `astropy-iers-data` for newer covered dates.
 
 Invalid settings and failed or partial propagation runs produce an error and a nonzero exit status. The final report and plot require a complete trajectory.
 
@@ -78,18 +83,21 @@ Invalid settings and failed or partial propagation runs produce an error and a n
 Save the example precise orbit file as `sentinel1a-reference.EOF` in the repository directory. [Sentinel-1A AUX_POEORB file](https://s1-orbits.s3.us-west-2.amazonaws.com/AUX_POEORB/S1A_OPER_AUX_POEORB_OPOD_20230821T080724_V20230731T225942_20230802T005942.EOF)
 
 ```bash
-python -m pip install astropy
 python validate_orbit.py sentinel1a-reference.EOF --hours 24
 ```
 
 The comparison converts the file's Earth-fixed position and velocity to GCRS with Astropy and its packaged IERS tables. It uses those axes as the simulator's J2000-aligned frame, initializes from the first observed state, then compares predictions with later observations at the same epochs. [Copernicus orbit product documentation](https://documentation.dataspace.copernicus.eu/Data/SentinelMissions/Sentinel1.html)
 
-The example begins at 2023-07-31 22:59:42 UTC. With the default forces and Astropy 8.0.3, the measured position errors were as follows.
+The example begins at 2023-07-31 22:59:42 UTC. Both models start from the same reference state and use the same sample epochs.
 
-| Duration | Reference samples after initialization | 3D position RMSE | Maximum 3D position error | Final 3D position error |
-| --- | ---: | ---: | ---: | ---: |
-| 1 hour | 360 | 100.016 m | 221.034 m | 221.034 m |
-| 24 hours | 8,640 | 1,477.792 m | 3,292.289 m | 3,170.592 m |
+| Gravity model | Duration | Reference samples after initialization | 3D position RMSE | Maximum 3D position error | Final 3D position error |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Zonal J2–J6 | 1 hour | 360 | 100.016 m | 221.034 m | 221.034 m |
+| EGM2008 degree/order 20 | 1 hour | 360 | 3.299 m | 4.759 m | 3.939 m |
+| Zonal J2–J6 | 24 hours | 8,640 | 1,477.792 m | 3,292.289 m | 3,170.592 m |
+| EGM2008 degree/order 20 | 24 hours | 8,640 | 231.978 m | 480.658 m | 479.720 m |
+
+To reproduce the zonal baseline, add `--gravity-model zonal` to the comparison command.
 
 ## Version history
 
@@ -102,6 +110,7 @@ The example begins at 2023-07-31 22:59:42 UTC. With the default forces and Astro
 | [2.0.4](https://github.com/DioMohammad/two_body_problem/commit/f9277b6a2071f0df1961f0a2603639be1862495d) | Compared complete-orbit averages and reported the separate work of drag and solar radiation pressure. |
 | [2.0.5](https://github.com/DioMohammad/two_body_problem/commit/dc8423550b6672d81e6b35a3adf7fbf0bab32748) | Preserved orbital phase for circular and equatorial states and corrected the phase plot label. |
 | [2.0.6](https://github.com/DioMohammad/two_body_problem/commit/f29004bfec1f1c0e53752193b105c578afe319eb) | Added validated JSON configuration, stopped on failed propagation, and compared the simulator with a precise Sentinel-1A orbit. |
+| [2.0.7](https://github.com/DioMohammad/two_body_problem/commit/3f0b44cffe78b4416d485e0380f46af77d49a972) | Added rotating EGM2008 gravity through degree and order 20 and compared its predictions with the zonal baseline. |
 
 ## License
 
