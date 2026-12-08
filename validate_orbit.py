@@ -8,7 +8,8 @@ import xml.etree.ElementTree as ET
 
 import numpy as np
 
-from orbit_config import epoch_offset_days, load_config
+from earth_gravity import EGM2008Gravity
+from orbit_config import DEFAULT_GRAVITY_MODEL, GRAVITY_MODELS, epoch_offset_days, load_config
 from two_body_problem import propagate
 
 
@@ -46,13 +47,15 @@ def read_poeorb(path):
     return epochs, states
 
 
-def compare_reference(path, hours):
+def compare_reference(path, hours, gravity_model=DEFAULT_GRAVITY_MODEL):
     """Propagate from the first observed state and compare at later reference epochs."""
     import astropy.units as u
     from astropy.coordinates import CartesianDifferential, CartesianRepresentation, GCRS, ITRS
     from astropy.time import Time
     from astropy.utils import iers
 
+    if gravity_model not in GRAVITY_MODELS:
+        raise ValueError(f"Unknown gravity model: {gravity_model}")
     if not isfinite(hours) or hours <= 0:
         raise ValueError("--hours must be positive and finite.")
     utc, states = read_poeorb(path)
@@ -83,9 +86,10 @@ def compare_reference(path, hours):
     initial = np.concatenate((positions[0], velocities[0]))
     epoch = times[0].to_datetime(timezone=timezone.utc)
     config = load_config()
+    earth_gravity = EGM2008Gravity(epoch, elapsed[-1]) if gravity_model == "egm2008" else None
     solution = propagate(
         initial, elapsed[-1], config["spacecraft"], config["perturbations"],
-        epoch_offset_days(epoch, elapsed[-1]), **config["solver"],
+        epoch_offset_days(epoch, elapsed[-1]), **config["solver"], earth_gravity=earth_gravity,
     )
     # Exclude the initial state, since it is shared by the model and reference.
     predicted = solution.sol(elapsed[1:]).T
@@ -93,6 +97,8 @@ def compare_reference(path, hours):
     velocity_error = np.linalg.norm(predicted[:, 3:] - velocities[1:], axis=1)
 
     print(f"Reference: {Path(path).name}")
+    gravity_label = "Zonal J2–J6" if earth_gravity is None else "EGM2008 degree/order 20"
+    print(f"Gravity model: {gravity_label}")
     print(f"Start UTC: {times[0].isot}   End UTC: {times[-1].isot}")
     print(f"Compared duration: {elapsed[-1] / 3600:.6f} h")
     print(f"Compared samples: {count - 1:,} (excluding the initial state)")
@@ -106,9 +112,11 @@ def cli():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("poeorb", type=Path, help="Local Sentinel-1A AUX_POEORB .EOF file.")
     parser.add_argument("--hours", type=float, default=24.0, help="Comparison span from the first state (default 24).")
+    parser.add_argument("--gravity-model", choices=GRAVITY_MODELS, default=DEFAULT_GRAVITY_MODEL,
+                        help="Gravity model used for the comparison (default egm2008).")
     args = parser.parse_args()
     try:
-        compare_reference(args.poeorb, args.hours)
+        compare_reference(args.poeorb, args.hours, args.gravity_model)
     except ImportError as exc:
         parser.exit(1, f"Reference comparison needs Astropy. Install it with python -m pip install astropy. {exc}\n")
     except (OSError, ValueError, RuntimeError, ET.ParseError) as exc:

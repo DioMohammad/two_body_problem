@@ -1,8 +1,9 @@
 """
-Sentinel-1A LEO Orbit Simulation  —  v2.0.6
+Sentinel-1A LEO Orbit Simulation  —  v2.0.7
 =============================================
-Perturbations: J2 through J6 + Atmospheric Drag (Harris-Priester) + SRP (conical shadow)
+Force models: EGM2008 degree/order 20 or J2–J6, atmospheric drag, and solar radiation pressure
 
+v2.0.7: Added rotating EGM2008 gravity through degree and order 20.
 v2.0.6: Added validated JSON settings and a separate Sentinel-1A reference comparison.
 v2.0.5: Preserved orbital phase in circular and equatorial element conversions.
 v2.0.4: Compared complete-orbit averages and reported the specific work of drag and SRP.
@@ -37,6 +38,7 @@ import matplotlib.pyplot as plt
 from mpl_toolkits.mplot3d import Axes3D
 import time
 
+from earth_gravity import EGM2008Gravity
 from orbit_config import DEFAULT_EPOCH_UTC, J2000_REFERENCE, SECONDS_PER_DAY, epoch_offset_days, load_config
 
 # ──────────────────────────────────────────────────────────
@@ -268,9 +270,7 @@ def nonconservative_accelerations(t, R, V, r, sat, flags, epoch_days):
 #  ODE
 # ──────────────────────────────────────────────────────────
 
-def satellite_ode(t, state, sat, flags, epoch_days=_DEFAULT_EPOCH_DAYS):
-    R = state[:3];  V = state[3:]
-    r  = np.linalg.norm(R)
+def zonal_acceleration(R, r, flags):
     r2 = r * r;     r3 = r2 * r
 
     # 1. Two-body gravity
@@ -331,20 +331,29 @@ def satellite_ode(t, state, sat, flags, epoch_days=_DEFAULT_EPOCH_DAYS):
             -(7)*P6*z/r + dP6*(1 - z**2/r2),
         ])
 
-    a_drag, a_SRP = nonconservative_accelerations(t, R, V, r, sat, flags, epoch_days)
+    return a_grav + a_J2 + a_J3 + a_J4 + a_J5 + a_J6
 
-    return np.concatenate([V, a_grav + a_J2 + a_J3 + a_J4 + a_J5 + a_J6 + a_drag + a_SRP])
+
+def satellite_ode(t, state, sat, flags, epoch_days=_DEFAULT_EPOCH_DAYS, earth_gravity=None):
+    R, V = state[:3], state[3:]
+    r = np.linalg.norm(R)
+    if earth_gravity is None:
+        a_gravity = zonal_acceleration(R, r, flags)
+    else:
+        a_gravity = earth_gravity.acceleration(t, R)
+    a_drag, a_SRP = nonconservative_accelerations(t, R, V, r, sat, flags, epoch_days)
+    return np.concatenate([V, a_gravity + a_drag + a_SRP])
 
 
 # ──────────────────────────────────────────────────────────
 #  ORBITAL ELEMENT CONVERSIONS
 # ──────────────────────────────────────────────────────────
 
-def oe2rv(a, e, inc, Omega, omega, nu):
+def oe2rv(a, e, inc, Omega, omega, nu, mu=MU):
     p     = a * (1 - e**2)
     r     = p / (1 + e * np.cos(nu))
     R_pqw = r  * np.array([np.cos(nu), np.sin(nu), 0.0])
-    V_pqw = np.sqrt(MU/p) * np.array([-np.sin(nu), e+np.cos(nu), 0.0])
+    V_pqw = np.sqrt(mu/p) * np.array([-np.sin(nu), e+np.cos(nu), 0.0])
     cO,sO = np.cos(Omega), np.sin(Omega)
     ci,si = np.cos(inc),   np.sin(inc)
     cw,sw = np.cos(omega),  np.sin(omega)
@@ -360,7 +369,7 @@ def oe2rv(a, e, inc, Omega, omega, nu):
 _ELEMENT_DIRECTION_TOL = 32 * np.finfo(float).eps
 
 
-def rv2oe(R, V):
+def rv2oe(R, V, mu=MU):
     """Return [a, e, i, Omega, omega, nu] with angles in radians.
 
     For a circular orbit, omega is zero and nu carries the phase from the
@@ -386,10 +395,10 @@ def rv2oe(R, V):
         reference = np.array([1.0, 0.0, 0.0])
         Omega = 0.0
 
-    eccentricity_vector = ((v**2 - MU / r) * R - np.dot(R, V) * V) / MU
+    eccentricity_vector = ((v**2 - mu / r) * R - np.dot(R, V) * V) / mu
     e = np.linalg.norm(eccentricity_vector)
-    energy = v**2 / 2 - MU / r
-    a = -MU / (2 * energy) if abs(e - 1) > 1e-10 else np.inf
+    energy = v**2 / 2 - mu / r
+    a = -mu / (2 * energy) if abs(e - 1) > 1e-10 else np.inf
 
     transverse = np.cross(normal, reference)
     phase = np.arctan2(np.dot(R, transverse), np.dot(R, reference))
@@ -401,8 +410,8 @@ def rv2oe(R, V):
     return np.array([a, e, inc, Omega, omega % (2 * np.pi), nu])
 
 
-def batch_rv2oe(R_arr, V_arr):
-    return np.array([rv2oe(R_arr[k], V_arr[k]) for k in range(len(R_arr))])
+def batch_rv2oe(R_arr, V_arr, mu=MU):
+    return np.array([rv2oe(R_arr[k], V_arr[k], mu) for k in range(len(R_arr))])
 
 
 # ──────────────────────────────────────────────────────────
@@ -425,7 +434,7 @@ def make_orbit_event(R0, V0):
     return orbit_event
 
 
-def orbit_mean_change(solution, crossing_times):
+def orbit_mean_change(solution, crossing_times, mu=MU):
     """Return last minus first complete-orbit means for a, e, and altitudes.
 
     Semi-major axis and altitudes are in meters. Uniform time samples from
@@ -440,15 +449,19 @@ def orbit_mean_change(solution, crossing_times):
         times = np.linspace(start, end, 257)
         states = solution.sol(times).T
         positions, velocities = states[:, :3], states[:, 3:]
-        a, e = batch_rv2oe(positions, velocities)[:, :2].T
+        a, e = batch_rv2oe(positions, velocities, mu)[:, :2].T
         perigee_altitude = a * (1.0 - e) - R_EARTH
         altitude = np.linalg.norm(positions, axis=1) - R_EARTH
         means.append(simpson(np.vstack((a, e, perigee_altitude, altitude)), x=times) / (end - start))
     return means[1] - means[0]
 
 
-def specific_mechanical_energy(positions, velocities, flags):
-    """Return kinetic plus central and active zonal potential energy [J/kg]."""
+def specific_mechanical_energy(positions, velocities, flags, *, times=None, earth_gravity=None):
+    """Return kinetic plus gravity potential energy [J/kg]."""
+    kinetic = 0.5 * np.sum(velocities**2, axis=-1)
+    if earth_gravity is not None:
+        return kinetic + earth_gravity.potential_energy(times, positions)
+
     radius = np.linalg.norm(positions, axis=-1)
     latitude_sine = positions[..., 2] / radius
     zonal_sum = np.zeros_like(radius)
@@ -456,13 +469,12 @@ def specific_mechanical_energy(positions, velocities, flags):
         if flags.get(f"J{degree}", False):
             polynomial = np.polynomial.legendre.legval(latitude_sine, [0.0] * degree + [1.0])
             zonal_sum += coefficient * (R_EARTH / radius)**degree * polynomial
-    kinetic = 0.5 * np.sum(velocities**2, axis=-1)
     potential = -MU / radius * (1.0 - zonal_sum)
     return kinetic + potential
 
 
-def nonconservative_work(solution, sat, flags, epoch_days, shadow_contacts):
-    """Integrate inertial drag and SRP power to obtain specific work [J/kg]."""
+def nonconservative_work(solution, sat, flags, epoch_days, shadow_contacts, *, earth_gravity=None):
+    """Integrate drag and SRP work, plus rotating-field work when applicable [J/kg]."""
     # Split the integration at both ends of each penumbra transition.
     boundaries = np.unique(np.concatenate((solution.t, *shadow_contacts)))
     widths = np.diff(boundaries)
@@ -470,11 +482,13 @@ def nonconservative_work(solution, sat, flags, epoch_days, shadow_contacts):
     times[::2] = boundaries
     times[1::2] = boundaries[:-1] + widths / 2.0
 
-    powers = np.empty((times.size, 2))
+    powers = np.empty((times.size, 2 if earth_gravity is None else 3))
     for k, (t, state) in enumerate(zip(times, solution.sol(times).T)):
         R, V = state[:3], state[3:]
         drag, srp = nonconservative_accelerations(t, R, V, np.linalg.norm(R), sat, flags, epoch_days)
-        powers[k] = np.dot(V, drag), np.dot(V, srp)
+        powers[k, :2] = np.dot(V, drag), np.dot(V, srp)
+        if earth_gravity is not None:
+            powers[k, 2] = earth_gravity.rotation_power(t, R)
 
     return widths @ (powers[:-2:2] + 4.0 * powers[1::2] + powers[2::2]) / 6.0
 
@@ -483,10 +497,10 @@ def nonconservative_work(solution, sat, flags, epoch_days, shadow_contacts):
 #  MAIN
 # ──────────────────────────────────────────────────────────
 
-def propagate(initial_state, duration_seconds, sat, flags, epoch_days, rtol, atol, events=()):
+def propagate(initial_state, duration_seconds, sat, flags, epoch_days, rtol, atol, events=(), *, earth_gravity=None):
     """Integrate a complete trajectory, raising on failed or partial runs."""
     solution = solve_ivp(
-        fun=lambda t, y: satellite_ode(t, y, sat, flags, epoch_days),
+        fun=lambda t, y: satellite_ode(t, y, sat, flags, epoch_days, earth_gravity),
         t_span=(0.0, duration_seconds),
         y0=initial_state,
         method="DOP853",
@@ -502,7 +516,7 @@ def propagate(initial_state, duration_seconds, sat, flags, epoch_days, rtol, ato
     return solution
 
 
-def run_isolation(initial_state, sat, flags, epoch_days, days, solver, orbit_event):
+def run_isolation(initial_state, sat, flags, epoch_days, days, solver, orbit_event, earth_gravity=None):
     """Print the changes between complete-orbit averages for each force case."""
     j2_only = dict.fromkeys(flags, False) | {"J2": True}
     cases = {"J2_only": j2_only}
@@ -513,14 +527,15 @@ def run_isolation(initial_state, sat, flags, epoch_days, days, solver, orbit_eve
     print(f"\n[PERTURBATION ISOLATION — {days:g} days, first vs. last complete orbit]")
     print(f"  {'Case':<12} {'Δe_mean':>12} {'Δa_mean[km]':>14} {'Δperi_mean[km]':>16}")
     for name, forces in cases.items():
+        gravity = earth_gravity if name == "all" else None
         try:
             solution = propagate(
                 initial_state, days * SECONDS_PER_DAY, sat, forces, epoch_days,
-                max(solver["rtol"], 1e-10), max(solver["atol"], 1e-12), events=orbit_event,
+                max(solver["rtol"], 1e-10), max(solver["atol"], 1e-12), events=orbit_event, earth_gravity=gravity,
             )
         except (RuntimeError, ValueError) as exc:
             raise RuntimeError(f"Isolation case {name} failed: {exc}") from exc
-        change = orbit_mean_change(solution, solution.t_events[0])
+        change = orbit_mean_change(solution, solution.t_events[0], MU if gravity is None else gravity.mu)
         if change is None:
             print(f"  {name:<12} Fewer than two complete orbits")
             continue
@@ -546,7 +561,12 @@ def main(epoch_utc=None, *, config_path=None, make_plot=True):
         raise ValueError("The orbit's perigee must be above the Earth's equatorial radius.")
     angles = np.radians([orbit["inclination_deg"], orbit["raan_deg"],
                          orbit["argument_of_perigee_deg"], orbit["true_anomaly_deg"]])
-    R0, V0 = oe2rv(a_0, e_0, *angles)
+    earth_gravity = None
+    if config["gravity_model"] == "egm2008":
+        duration = max(T_seconds, config["isolation_days"] * SECONDS_PER_DAY)
+        earth_gravity = EGM2008Gravity(epoch_utc, duration)
+    mu = MU if earth_gravity is None else earth_gravity.mu
+    R0, V0 = oe2rv(a_0, e_0, *angles, mu=mu)
     y0 = np.concatenate([R0, V0])
     orbit_event = make_orbit_event(R0, V0)
     shadow_at_epoch = partial(shadow_event, epoch_days=epoch_days)
@@ -554,13 +574,13 @@ def main(epoch_utc=None, *, config_path=None, make_plot=True):
     sunlight_contact = partial(shadow_at_epoch, contact=1)
 
     if config["isolation_days"] > 0:
-        run_isolation(y0, sat, flags, epoch_days, config["isolation_days"], solver, orbit_event)
+        run_isolation(y0, sat, flags, epoch_days, config["isolation_days"], solver, orbit_event, earth_gravity)
 
     print(f"\nStarting integration for {T_days:g} days...")
     t_start = time.time()
     sol = propagate(
         y0, T_seconds, sat, flags, epoch_days, **solver,
-        events=(shadow_at_epoch, orbit_event, umbra_contact, sunlight_contact),
+        events=(shadow_at_epoch, orbit_event, umbra_contact, sunlight_contact), earth_gravity=earth_gravity,
     )
     elapsed = time.time() - t_start
     print(f"Integration complete in {elapsed:.2f} seconds.")
@@ -575,13 +595,13 @@ def main(epoch_utc=None, *, config_path=None, make_plot=True):
     alt    = (r_mag - R_EARTH) / 1e3
 
     m      = sat['m']
-    eps_t  = specific_mechanical_energy(R, V, flags)
+    eps_t  = specific_mechanical_energy(R, V, flags, times=t, earth_gravity=earth_gravity)
     E_tot  = m * eps_t
     L      = np.cross(R, m*V)
     L_mag  = np.linalg.norm(L, axis=1)
 
     print("Computing orbital elements...")
-    OE      = batch_rv2oe(R, V)
+    OE      = batch_rv2oe(R, V, mu)
     a_t     = OE[:,0]/1e3
     e_t     = OE[:,1]
     i_t     = np.degrees(OE[:,2])
@@ -590,7 +610,7 @@ def main(epoch_utc=None, *, config_path=None, make_plot=True):
     nu_t    = np.degrees(OE[:,5])
     phase_t = (omega_t + nu_t) % 360
 
-    T_orbit      = 2*np.pi*np.sqrt((a_t*1e3)**3/MU)
+    T_orbit      = 2*np.pi*np.sqrt((a_t*1e3)**3/mu)
     Omega_unwrap = np.unwrap(np.radians(Omega_t)) * 180/np.pi
     raan_rate    = (Omega_unwrap[-1] - Omega_unwrap[0]) / T_days
 
@@ -599,10 +619,11 @@ def main(epoch_utc=None, *, config_path=None, make_plot=True):
 
     E_var  = (E_tot.max()-E_tot.min()) / abs(E_tot.mean()) * 100
     L_var  = (L_mag.max()-L_mag.min()) /     L_mag.mean()  * 100
-    mean_change = orbit_mean_change(sol, sol.t_events[1])
-    drag_work, srp_work = nonconservative_work(sol, sat, flags, epoch_days, sol.t_events[2:])
+    mean_change = orbit_mean_change(sol, sol.t_events[1], mu)
+    work = nonconservative_work(sol, sat, flags, epoch_days, sol.t_events[2:], earth_gravity=earth_gravity)
+    drag_work, srp_work = work[:2]
     eps_change = eps_t[-1] - eps_t[0]
-    energy_residual = eps_change - drag_work - srp_work
+    energy_residual = eps_change - work.sum()
 
     eclipse_seconds, n_crossings = eclipse_statistics(sol, shadow_at_epoch)
     eclipse_frac = 100 * eclipse_seconds / (t[-1] - t[0])
@@ -615,12 +636,14 @@ def main(epoch_utc=None, *, config_path=None, make_plot=True):
 
     # ── Diagnostic report ─────────────────────
     print(f"\n{'='*57}")
-    print(f"  Sentinel-1A LEO Simulation — Diagnostic Report v2.0.6")
+    print(f"  Sentinel-1A LEO Simulation — Diagnostic Report v2.0.7")
     print(f"{'='*57}")
 
     print(f"\n[INTEGRATION]")
     print(f"  Epoch (UTC)       : {epoch_utc.isoformat()}")
-    print("  Reference frame  : J2000 equatorial")
+    print("  Reference frame  : J2000-aligned inertial axes")
+    gravity_label = "Zonal J2–J6" if earth_gravity is None else "EGM2008 degree/order 20"
+    print(f"  Gravity model     : {gravity_label}")
     print(f"  Duration          : {T_days:g} days  ({T_seconds:.0f} s)")
     print(f"  Total ODE steps   : {len(sol.t):,}")
     print(f"  Avg step size     : {T_seconds/len(sol.t):.2f} s")
@@ -675,6 +698,8 @@ def main(epoch_utc=None, *, config_path=None, make_plot=True):
     print(f"  Spec. energy Δ    : {eps_change:+.6f} J/kg")
     print(f"  Drag work         : {drag_work:+.6f} J/kg")
     print(f"  SRP work          : {srp_work:+.6f} J/kg")
+    if earth_gravity is not None:
+        print(f"  Rotating gravity  : {work[2]:+.6f} J/kg (work)")
     print(f"  Mean drag power   : {drag_work / (t[-1] - t[0]):+.6e} W/kg")
     print(f"  Energy residual   : {energy_residual:+.6e} J/kg (energy change minus work)")
     print(f"  Total energy var. : {E_tot.max()-E_tot.min():.6e} J  ({E_var:.6e} %)")
@@ -710,7 +735,7 @@ def main(epoch_utc=None, *, config_path=None, make_plot=True):
     phasep = phase_t[::step]
     epsp   = eps_t[::step]
 
-    flag_str = f"J2={flags['J2']}, J3={flags['J3']}, Drag={flags['drag']}, SRP={flags['SRP']}"
+    flag_str = f"{gravity_label}, Drag={flags['drag']}, SRP={flags['SRP']}"
     fig = plt.figure(figsize=(16, 10))
     fig.suptitle(f"Sentinel-1A Orbit — {T_days:g} days  ({flag_str})", fontsize=13)
 
@@ -776,7 +801,7 @@ def main(epoch_utc=None, *, config_path=None, make_plot=True):
     ax9.set_title('Specific Mechanical Energy'); ax9.grid(True)
 
     plt.tight_layout()
-    out = 'sentinel1a_orbit_v2.0.6.png'
+    out = 'sentinel1a_orbit_v2.0.7.png'
     plt.savefig(out, dpi=150, bbox_inches='tight')
     print(f"Plot saved to: {out}")
     plt.show()

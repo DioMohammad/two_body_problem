@@ -10,11 +10,14 @@ from sys import float_info
 SECONDS_PER_DAY = 86400.0
 J2000_REFERENCE = datetime(2000, 1, 1, 12, tzinfo=timezone.utc)
 DEFAULT_EPOCH_UTC = datetime(2026, 3, 20, 12, tzinfo=timezone.utc)
+GRAVITY_MODELS = ("egm2008", "zonal")
+DEFAULT_GRAVITY_MODEL = "egm2008"
 
 _DEFAULT_CONFIG = {
     "epoch_utc": DEFAULT_EPOCH_UTC.isoformat(),
     "duration_days": 30.0,
     "isolation_days": 7.0,
+    "gravity_model": DEFAULT_GRAVITY_MODEL,
     "orbit": {
         "semi_major_axis_km": 7071.137,
         "eccentricity": 0.0001,
@@ -80,6 +83,14 @@ def load_config(path=None, epoch_utc=None):
     """Merge a partial JSON configuration with the built-in scenario."""
     overrides = {} if path is None else json.loads(Path(path).read_text(encoding="utf-8"))
     config = _merge_config(_DEFAULT_CONFIG, overrides)
+    zonal_keys = {"J2", "J3", "J4", "J5", "J6"}
+    legacy_switches = zonal_keys.intersection(overrides.get("perturbations", {}))
+    if "gravity_model" not in overrides and legacy_switches:
+        config["gravity_model"] = "zonal"
+    if config["gravity_model"] not in GRAVITY_MODELS:
+        raise ValueError(f"gravity_model must be one of {', '.join(GRAVITY_MODELS)}.")
+    if config["gravity_model"] == "egm2008" and any(not config["perturbations"][key] for key in zonal_keys):
+        raise ValueError("Individual J2–J6 switches require gravity_model zonal.")
     if epoch_utc is None:
         try:
             epoch_utc = datetime.fromisoformat(config["epoch_utc"].replace("Z", "+00:00"))
