@@ -27,7 +27,7 @@ py -3 -m venv .venv
 .\.venv\Scripts\python.exe two_body_problem.py
 ```
 
-The default run prints a 7-day comparison of individual perturbations, then propagates the full model for 30 days. It writes and displays `sentinel1a_orbit_v2.0.4.png`, which includes a 3D trajectory and time histories of altitude, speed, orbital elements, and specific energy. The terminal report includes the initial and final orbital states and the fraction of time with modeled illumination below 50%. It also compares time averages over the first and last complete revolutions and reports specific drag and solar radiation pressure work. The energy residual measures the difference between the change in mechanical energy and the sum of those work terms.
+The default run prints a 7-day comparison of individual perturbations, then propagates the full model for 30 days. It writes and displays `sentinel1a_orbit_v2.0.5.png`, which includes a 3D trajectory and time histories of altitude, speed, orbital elements, and specific energy. The terminal report includes the initial and final orbital states and the fraction of time with modeled illumination below 50%. It also compares time averages over the first and last complete revolutions and reports specific drag and solar radiation pressure work. The energy residual measures the difference between the change in mechanical energy and the sum of those work terms.
 
 ## Orbit and force model
 
@@ -37,6 +37,8 @@ The default run prints a 7-day comparison of individual perturbations, then prop
 - Adaptive integration with SciPy's DOP853 solver.
 
 The default initial semimajor axis is 7,071.137 km, the eccentricity is 0.0001, and the inclination is 98.18°. The default epoch is 20 March 2026 at 12:00 UTC. Orbital elements in the report are osculating and include short-period variations.
+
+The phase plot displays `ω + ν`, with `ν` denoting true anomaly for eccentric orbits. For circular inclined orbits, `ω` is set to zero and the phase is measured from the ascending node. For equatorial orbits, `Ω` is set to zero and the phase is measured from inertial `+X` in the direction of motion.
 
 ## Configuration
 
@@ -59,6 +61,7 @@ The simulation settings are in the Python script. [two_body_problem.py](two_body
 | [2.0.2](https://github.com/DioMohammad/two_body_problem/commit/e963d854e76429129e347ea1261074de8ef14834) | Restricted shadow crossings to the night side and calculated eclipse fraction from elapsed time. |
 | [2.0.3](https://github.com/DioMohammad/two_body_problem/commit/77b269c599b88e5f9935a47d2ad7fd018abb9a8b) | Corrected the Harris–Priester atmosphere and added an epoch-based J2000 Sun model with distance-dependent radiation pressure. |
 | [2.0.4](https://github.com/DioMohammad/two_body_problem/commit/f9277b6a2071f0df1961f0a2603639be1862495d) | Compared complete-orbit averages and reported the separate work of drag and solar radiation pressure. |
+| [2.0.5](https://github.com/DioMohammad/two_body_problem/commit/dc8423550b6672d81e6b35a3adf7fbf0bab32748) | Preserved orbital phase for circular and equatorial states and corrected the phase plot label. |
 
 ## License
 
