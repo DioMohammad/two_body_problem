@@ -1,8 +1,9 @@
 """
-Sentinel-1A LEO Orbit Simulation  —  v2.0.4
+Sentinel-1A LEO Orbit Simulation  —  v2.0.5
 =============================================
 Perturbations: J2 through J6 + Atmospheric Drag (Harris-Priester) + SRP (conical shadow)
 
+v2.0.5: Preserved orbital phase in circular and equatorial element conversions.
 v2.0.4: Compared complete-orbit averages and reported the specific work of drag and SRP.
 v2.0.3: Updated the Harris-Priester atmosphere and added an epoch-based J2000 Sun model.
 v2.0.2: Corrected eclipse crossing counts and computed eclipse fraction from elapsed time.
@@ -353,31 +354,49 @@ def oe2rv(a, e, inc, Omega, omega, nu):
     return Q @ R_pqw, Q @ V_pqw
 
 
+# Treat a direction as undefined only at the scale of floating-point noise.
+_ELEMENT_DIRECTION_TOL = 32 * np.finfo(float).eps
+
+
 def rv2oe(R, V):
-    r  = np.linalg.norm(R);  v = np.linalg.norm(V)
-    H  = np.cross(R, V);     h = np.linalg.norm(H)
-    N  = np.cross([0,0,1], H); n = np.linalg.norm(N)
-    Ev = ((v**2 - MU/r)*R - np.dot(R,V)*V) / MU
-    e  = np.linalg.norm(Ev)
-    eps = v**2/2 - MU/r
-    a   = -MU/(2*eps) if abs(e-1) > 1e-10 else np.inf
-    inc = np.arccos(np.clip(H[2]/h, -1, 1))
-    if n > 1e-10:
-        Omega = np.arccos(np.clip(N[0]/n, -1, 1))
-        if N[1] < 0: Omega = 2*np.pi - Omega
+    """Return [a, e, i, Omega, omega, nu] with angles in radians.
+
+    For a circular orbit, omega is zero and nu carries the phase from the
+    ascending node. For an equatorial orbit, Omega is zero and the phase is
+    measured from inertial +X in the direction of motion. In a circular
+    equatorial orbit, both Omega and omega are zero.
+    """
+    r = np.linalg.norm(R)
+    v = np.linalg.norm(V)
+    momentum = np.cross(R, V)
+    h = np.linalg.norm(momentum)
+    if r == 0.0 or h == 0.0:
+        raise ValueError("Orbital elements require nonzero position and angular momentum.")
+
+    normal = momentum / h
+    node = np.array([-normal[1], normal[0], 0.0])
+    sin_inc = np.hypot(node[0], node[1])
+    inc = np.arctan2(sin_inc, normal[2])
+    if sin_inc > _ELEMENT_DIRECTION_TOL:
+        reference = node / sin_inc
+        Omega = np.arctan2(node[1], node[0]) % (2 * np.pi)
     else:
+        reference = np.array([1.0, 0.0, 0.0])
         Omega = 0.0
-    if n > 1e-10 and e > 1e-10:
-        omega = np.arccos(np.clip(np.dot(N,Ev)/(n*e), -1, 1))
-        if Ev[2] < 0: omega = 2*np.pi - omega
+
+    eccentricity_vector = ((v**2 - MU / r) * R - np.dot(R, V) * V) / MU
+    e = np.linalg.norm(eccentricity_vector)
+    energy = v**2 / 2 - MU / r
+    a = -MU / (2 * energy) if abs(e - 1) > 1e-10 else np.inf
+
+    transverse = np.cross(normal, reference)
+    phase = np.arctan2(np.dot(R, transverse), np.dot(R, reference))
+    if e > _ELEMENT_DIRECTION_TOL:
+        omega = np.arctan2(np.dot(eccentricity_vector, transverse), np.dot(eccentricity_vector, reference))
     else:
         omega = 0.0
-    if e > 1e-10:
-        nu = np.arccos(np.clip(np.dot(Ev,R)/(e*r), -1, 1))
-        if np.dot(R,V) < 0: nu = 2*np.pi - nu
-    else:
-        nu = 0.0
-    return np.array([a, e, inc, Omega, omega, nu])
+    nu = (phase - omega) % (2 * np.pi)
+    return np.array([a, e, inc, Omega, omega % (2 * np.pi), nu])
 
 
 def batch_rv2oe(R_arr, V_arr):
@@ -565,8 +584,8 @@ def main(epoch_utc=DEFAULT_EPOCH_UTC):
     i_t     = np.degrees(OE[:,2])
     Omega_t = np.degrees(OE[:,3])
     omega_t = np.degrees(OE[:,4])
-    M_t     = np.degrees(OE[:,5])
-    u_t     = (omega_t + M_t) % 360
+    nu_t    = np.degrees(OE[:,5])
+    phase_t = (omega_t + nu_t) % 360
 
     T_orbit      = 2*np.pi*np.sqrt((a_t*1e3)**3/MU)
     Omega_unwrap = np.unwrap(np.radians(Omega_t)) * 180/np.pi
@@ -593,7 +612,7 @@ def main(epoch_utc=DEFAULT_EPOCH_UTC):
 
     # ── Diagnostic report ─────────────────────
     print(f"\n{'='*57}")
-    print(f"  Sentinel-1A LEO Simulation — Diagnostic Report v2.0.4")
+    print(f"  Sentinel-1A LEO Simulation — Diagnostic Report v2.0.5")
     print(f"{'='*57}")
 
     print(f"\n[INTEGRATION]")
@@ -682,7 +701,7 @@ def main(epoch_utc=DEFAULT_EPOCH_UTC):
     ep     = e_t[::step]
     ip     = i_t[::step]
     Op     = Omega_unwrap[::step]   # FIX: use unwrapped RAAN
-    up     = u_t[::step]
+    phasep = phase_t[::step]
     epsp   = eps_t[::step]
 
     flag_str = f"J2={flags['J2']}, J3={flags['J3']}, Drag={flags['drag']}, SRP={flags['SRP']}"
@@ -738,11 +757,11 @@ def main(epoch_utc=DEFAULT_EPOCH_UTC):
     ax7.set_xlabel('Time [days]'); ax7.set_ylabel('RAAN [deg]')
     ax7.set_title('RAAN (Ω) — unwrapped'); ax7.grid(True)
 
-    # 8 — Argument of latitude (singularity-free)
+    # 8 — Argument of latitude for inclined orbits, along-motion longitude for equatorial orbits
     ax8 = fig.add_subplot(3, 3, 8)
-    ax8.plot(tp, up, color=(0.8, 0.4, 0), lw=0.8)
-    ax8.set_xlabel('Time [days]'); ax8.set_ylabel('Arg. of Latitude [deg]')
-    ax8.set_title('Argument of Latitude (u = ω+M)'); ax8.grid(True)
+    ax8.plot(tp, phasep, color=(0.8, 0.4, 0), lw=0.8)
+    ax8.set_xlabel('Time [days]'); ax8.set_ylabel('Orbital Phase [deg]')
+    ax8.set_title('Orbital Phase (ω + ν)'); ax8.grid(True)
 
     # 9 — Specific mechanical energy including zonal potential
     ax9 = fig.add_subplot(3, 3, 9)
@@ -751,7 +770,7 @@ def main(epoch_utc=DEFAULT_EPOCH_UTC):
     ax9.set_title('Specific Mechanical Energy'); ax9.grid(True)
 
     plt.tight_layout()
-    out = 'sentinel1a_orbit_v2.0.4.png'
+    out = 'sentinel1a_orbit_v2.0.5.png'
     plt.savefig(out, dpi=150, bbox_inches='tight')
     print(f"Plot saved to: {out}")
     plt.show()
