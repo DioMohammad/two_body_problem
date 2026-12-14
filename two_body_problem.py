@@ -5,6 +5,7 @@ from functools import partial
 from math import asin, cos, exp, radians, sin, sqrt
 from pathlib import Path
 from time import perf_counter
+from xml.etree.ElementTree import ParseError
 
 import numpy as np
 from scipy.integrate import simpson, solve_ivp
@@ -12,8 +13,10 @@ from scipy.integrate import simpson, solve_ivp
 from earth_gravity import EGM2008Gravity
 from orbit_config import DEFAULT_EPOCH_UTC, J2000_REFERENCE, SECONDS_PER_DAY, ZONAL_TERMS, epoch_offset_days, load_config
 from orbit_environment import DEFAULT_SURFACE_MODELS, build_surface_models
+from orbit_reference import SECONDS_PER_HOUR, load_reference_arc
+from orbit_report import print_reference_accuracy, print_table
 
-VERSION = "2.0.9"
+VERSION = "2.0.10"
 
 # ──────────────────────────────────────────────────────────
 #  PHYSICAL CONSTANTS
@@ -520,8 +523,7 @@ def run_isolation(initial_state, sat, flags, epoch_days, days, solver, orbit_eve
         cases["All selected"] = flags
     mu = MU if earth_gravity is None else earth_gravity.mu
 
-    print(f"Force comparison over {days:g} days (last minus first complete orbit)")
-    print(f"  {'Case':<16} {'Δe':>12} {'Δa [km]':>12} {'Δperigee [km]':>15}")
+    rows = []
     for name, forces in cases.items():
         try:
             solution = propagate(
@@ -533,10 +535,12 @@ def run_isolation(initial_state, sat, flags, epoch_days, days, solver, orbit_eve
             raise RuntimeError(f"Isolation case {name} failed: {exc}") from exc
         change = orbit_mean_change(solution, solution.t_events[0], mu)
         if change is None:
-            print(f"  {name:<16} Fewer than two complete orbits")
+            rows.append((name, "-", "-", "-"))
             continue
         a_change, e_change, perigee_change, _ = change
-        print(f"  {name:<16} {e_change:>+12.8f} {a_change / 1e3:>+12.6f} {perigee_change / 1e3:>+15.6f}")
+        rows.append((name, f"{e_change:+.8f}", f"{a_change / 1e3:+.6f}", f"{perigee_change / 1e3:+.6f}"))
+    print_table(f"Force comparison | {days:g} days | Last minus first complete orbit",
+                ("Case", "Δe", "Δa [km]", "Δperigee [km]"), rows, right=(1, 2, 3))
 
 
 def plot_orbit(times, positions, diagnostics, title, output):
@@ -571,38 +575,50 @@ def plot_orbit(times, positions, diagnostics, title, output):
     if output["save_plot"]:
         path = Path(output["plot_path"])
         fig.savefig(path, dpi=150)
-        print(f"Plot saved: {path}")
+        print_table("Output", ("Item", "File"), [("Orbit plot", str(path))])
     if output["show_plot"]:
         plt.show()
     plt.close(fig)
 
 
-def main(epoch_utc=None, *, config_path=None, make_plot=True):
+def main(epoch_utc=None, *, config_path=None, make_plot=True, reference_paths=None):
     config = load_config(config_path, epoch_utc)
     epoch_utc = config["epoch_utc"]
     duration_days = config["duration_days"]
     duration = duration_days * SECONDS_PER_DAY
-    epoch_days = epoch_offset_days(epoch_utc, duration)
     sat = config["spacecraft"]
     flags = config["perturbations"]
     output = config["output"]
     isolation_days = config["isolation_days"]
 
-    orbit = config["orbit"]
-    a0 = orbit["semi_major_axis_km"] * 1e3
-    e0 = orbit["eccentricity"]
-    if not np.isfinite(a0) or a0 * (1.0 - e0) <= R_EARTH:
-        raise ValueError("The orbit's perigee must be above the Earth's equatorial radius.")
-    angles = np.radians([orbit[key] for key in ("inclination_deg", "raan_deg",
-                                               "argument_of_perigee_deg", "true_anomaly_deg")])
-
     model_duration = max(duration, isolation_days * SECONDS_PER_DAY)
+    reference_settings = config["reference"]
+    paths = reference_settings["paths"] if reference_paths is None else reference_paths
+    windows = reference_settings["hours"]
+    reference = None
+    if paths:
+        print("Loading Sentinel-1A orbit reference...", flush=True)
+        reference = load_reference_arc(paths, min(duration, windows[-1] * SECONDS_PER_HOUR),
+                                       reference_settings["start_utc"])
+        epoch_utc = config["epoch_utc"] = reference.epoch
+    epoch_days = epoch_offset_days(epoch_utc, model_duration)
+
     earth_gravity = None
     if config["gravity_model"] == "egm2008":
         earth_gravity = EGM2008Gravity(epoch_utc, model_duration)
     surface_models = build_surface_models(config, model_duration, earth_gravity)
     mu = MU if earth_gravity is None else earth_gravity.mu
-    position0, velocity0 = oe2rv(a0, e0, *angles, mu=mu)
+    if reference is None:
+        orbit = config["orbit"]
+        a0 = orbit["semi_major_axis_km"] * 1e3
+        e0 = orbit["eccentricity"]
+        if not np.isfinite(a0) or a0 * (1.0 - e0) <= R_EARTH:
+            raise ValueError("The orbit's perigee must be above the Earth's equatorial radius.")
+        angles = np.radians([orbit[key] for key in ("inclination_deg", "raan_deg",
+                                                   "argument_of_perigee_deg", "true_anomaly_deg")])
+        position0, velocity0 = oe2rv(a0, e0, *angles, mu=mu)
+    else:
+        position0, velocity0 = reference.positions[0], reference.velocities[0]
     initial_state = np.concatenate((position0, velocity0))
     orbit_event = make_orbit_event(position0, velocity0)
     shadow = partial(shadow_event, epoch_days=epoch_days)
@@ -614,10 +630,22 @@ def main(epoch_utc=None, *, config_path=None, make_plot=True):
     gravity_label = "EGM2008 (20 × 20)" if earth_gravity is not None else zonal or "Central only"
     atmosphere = "NRLMSIS 2.0" if config["atmosphere_model"] == "nrlmsis2" else "Harris–Priester"
     spacecraft = "Sentinel-1A box and solar wings" if config["spacecraft_model"] == "sentinel1a" else "Constant mass and areas"
-    print(f"Two-Body Orbit Simulator v{VERSION} | {duration_days:g} days from {epoch_utc.isoformat()}")
-    print(f"Gravity: {gravity_label} | Drag: {atmosphere if flags['drag'] else 'off'} | "
-          f"SRP: {'on' if flags['SRP'] else 'off'}")
-    print(f"Spacecraft: {spacecraft}")
+    initial_source = "Configured orbit elements"
+    reference_status = "Off (set reference.paths or pass --reference)"
+    if reference is not None:
+        initial_source = "Observed position and velocity"
+        reference_status = (f"{reference.file_count} file(s), "
+                            f"{reference.available_seconds / SECONDS_PER_HOUR:,.3f} h contiguous")
+    print_table(f"Two-Body Orbit Simulator v{VERSION}", ("Setting", "Value"), [
+        ("Start (UTC)", epoch_utc.isoformat()),
+        ("Duration", f"{duration_days:g} days"),
+        ("Initial state", initial_source),
+        ("Gravity", gravity_label),
+        ("Drag", atmosphere if flags["drag"] else "Off"),
+        ("SRP", "On" if flags["SRP"] else "Off"),
+        ("Spacecraft", spacecraft),
+        ("Reference", reference_status),
+    ])
 
     if isolation_days:
         run_isolation(initial_state, sat, flags, epoch_days, isolation_days, config["solver"], orbit_event,
@@ -638,15 +666,26 @@ def main(epoch_utc=None, *, config_path=None, make_plot=True):
     mean_change = orbit_mean_change(solution, solution.t_events[1], mu)
     eclipse_seconds, _ = eclipse_statistics(solution, shadow)
 
-    print(f"Completed in {elapsed:.2f} s ({len(times) - 1:,} integration steps)")
-    print(f"Altitude range: {altitude_km.min():.3f}–{altitude_km.max():.3f} km | Final: {altitude_km[-1]:.3f} km")
-    print(f"Final orbit: a={a[-1] / 1e3:.3f} km, e={e[-1]:.7f}, i={np.degrees(inc[-1]):.6f} deg")
+    rows = [
+        ("Integration", f"{elapsed:.2f} s / {len(times) - 1:,} steps"),
+        ("Altitude range", f"{altitude_km.min():.3f} to {altitude_km.max():.3f} km"),
+        ("Final altitude", f"{altitude_km[-1]:.3f} km"),
+        ("Final semi-major axis", f"{a[-1] / 1e3:.3f} km"),
+        ("Final eccentricity", f"{e[-1]:.7f}"),
+        ("Final inclination (J2000)", f"{np.degrees(inc[-1]):.6f} deg"),
+        ("RAAN drift (J2000)", f"{(raan_deg[-1] - raan_deg[0]) / duration_days:+.6f} deg/day"),
+        ("Eclipse (<50% illumination)", f"{100 * eclipse_seconds / duration:.2f}%"),
+    ]
     if mean_change is not None:
         a_change, _, perigee_change, altitude_change = mean_change
-        print(f"Last minus first complete orbit (mean): Δa={a_change:+.1f} m, "
-              f"Δperigee={perigee_change:+.1f} m, Δaltitude={altitude_change:+.1f} m")
-    print(f"RAAN drift (J2000): {(raan_deg[-1] - raan_deg[0]) / duration_days:+.6f} deg/day | "
-          f"Eclipse (<50% illumination): {100 * eclipse_seconds / duration:.2f}%")
+        rows.extend((
+            ("Mean Δa (last vs first orbit)", f"{a_change:+.1f} m"),
+            ("Mean Δperigee", f"{perigee_change:+.1f} m"),
+            ("Mean Δaltitude", f"{altitude_change:+.1f} m"),
+        ))
+    print_table("Simulation results", ("Metric", "Value"), rows)
+    if reference is not None:
+        print_reference_accuracy(solution, reference, windows)
 
     plot_enabled = make_plot and (output["save_plot"] or output["show_plot"])
     if plot_enabled or output["energy_budget"]:
@@ -655,13 +694,15 @@ def main(epoch_utc=None, *, config_path=None, make_plot=True):
         work = nonconservative_work(solution, sat, flags, epoch_days, solution.t_events[2:],
                                     earth_gravity=earth_gravity, surface_models=surface_models)
         delta = energy[-1] - energy[0]
-        print(f"Specific energy change: {delta:+.6f} J/kg | Energy balance residual: {delta - work.sum():+.6e} J/kg")
+        rows = [("Specific energy change", f"{delta:+.6f}"),
+                ("Energy balance residual", f"{delta - work.sum():+.6e}")]
         if flags["drag"]:
-            print(f"Drag work: {work[0]:+.6f} J/kg")
+            rows.append(("Drag work", f"{work[0]:+.6f}"))
         if flags["SRP"]:
-            print(f"SRP work: {work[1]:+.6f} J/kg")
+            rows.append(("SRP work", f"{work[1]:+.6f}"))
         if earth_gravity is not None:
-            print(f"Rotating gravity work: {work[2]:+.6f} J/kg")
+            rows.append(("Rotating gravity work", f"{work[2]:+.6f}"))
+        print_table("Energy budget", ("Metric", "Value [J/kg]"), rows, right=(1,))
     if plot_enabled:
         diagnostics = (
             ("Altitude [km]", altitude_km),
@@ -680,14 +721,15 @@ def cli():
     parser = argparse.ArgumentParser(description="Propagate a bound Earth orbit.")
     parser.add_argument("--config", type=Path, help="JSON configuration (defaults to orbit_settings.json).")
     parser.add_argument("--no-plot", action="store_true", help="Run without saving or displaying a plot.")
+    parser.add_argument("--reference", type=Path, nargs="+", help="Sentinel-1A .EOF files or directories for error reporting.")
     args = parser.parse_args()
     default_path = Path(__file__).with_name("orbit_settings.json")
     config_path = args.config
     if config_path is None and default_path.is_file():
         config_path = default_path
     try:
-        main(config_path=config_path, make_plot=not args.no_plot)
-    except (OSError, ValueError, RuntimeError) as exc:
+        main(config_path=config_path, make_plot=not args.no_plot, reference_paths=args.reference)
+    except (ImportError, OSError, ValueError, RuntimeError, ParseError) as exc:
         parser.exit(1, f"Simulation error: {exc}\n")
 
 

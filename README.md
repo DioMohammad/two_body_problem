@@ -1,4 +1,4 @@
-# Two-Body Orbit Simulator · v2.0.9
+# Two-Body Orbit Simulator · v2.0.10
 
 A Python simulator for predicting a spacecraft's 3D position and velocity in Earth orbit. It converts initial orbital elements into an inertial Cartesian state and integrates it with SciPy's adaptive DOP853 solver. The default example is a nearly circular, Sentinel-1A-like orbit. The terminal summarizes the forces, orbital changes and eclipse fraction.
 
@@ -74,6 +74,26 @@ python two_body_problem.py --no-plot
 Download [SW-All.csv](https://celestrak.org/SpaceData/SW-All.csv) and the Sentinel-1A mass-history file listed under **Satellite Parameters for POD**. Each simulation uses its local weather file. An operational forecast requires an as-issued weather dataset with suitable forecast inputs for the full horizon. [CelesTrak data definitions](https://celestrak.org/SpaceData/SpaceWx-format.php) · [Sentinel-1 POD files](https://sentiwiki.copernicus.eu/web/s1-processing#S1Processing-SatelliteParametersforPOD)
 
 ## Reference comparison
+
+To include measured orbit errors in the simulator's terminal report, pass a Sentinel-1A AUX_POEORB file with `--reference`. [Download the one-day example file](https://s1-orbits.s3.us-west-2.amazonaws.com/AUX_POEORB/S1A_OPER_AUX_POEORB_OPOD_20230821T080724_V20230731T225942_20230802T005942.EOF)
+
+```bash
+python two_body_problem.py --reference sentinel1a-reference.EOF --no-plot
+```
+
+For regular use, add this block to your existing JSON file. `paths` accepts individual .EOF files or directories of .EOF files, relative to the configuration file. A folder of consecutive daily products can support a 30-day comparison.
+
+```json
+{
+  "reference": {
+    "paths": ["references"],
+    "start_utc": "",
+    "hours": [1, 24, 720]
+  }
+}
+```
+
+In reference mode, the simulator initializes from the first observed position and velocity. An optional `start_utc` selects a specific sample timestamp. The chosen forces and run duration come from your simulation configuration. Overlapping products are merged chronologically, keeping one state at each epoch. Errors are evaluated at the reference epochs after initialization. The table reports 3D position RMSE, last and maximum position error, and 3D velocity RMSE. A span beyond the run or beyond contiguous reference coverage is labeled accordingly. For a one-day run, set `duration_days` to `1`. Set it to at least `30` for the 720-hour row. The comparison includes the effects of any maneuvers present in the reference orbit.
 
 `validate_orbit.py` compares one file against the baseline or against the force and solver settings supplied with `--config`. In either case it takes the start time, initial state and comparison samples from the reference file. `benchmark_orbit.py` compares the original force settings, MSIS alone, the spacecraft profile alone, and both together, using the same initial reference state, epochs, gravity and solver settings. It reports 3D position and velocity errors and radial, along-track and cross-track position RMSE. The initial reference state is excluded from all scores.
 

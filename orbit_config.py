@@ -43,6 +43,7 @@ _DEFAULT_CONFIG = {
     },
     "perturbations": dict.fromkeys((*ZONAL_TERMS, "drag", "SRP"), True),
     "solver": {"rtol": 1e-12, "atol": 1e-14},
+    "reference": {"paths": [], "start_utc": "", "hours": [1, 24, 720]},
     "output": {
         "save_plot": True,
         "show_plot": True,
@@ -50,6 +51,13 @@ _DEFAULT_CONFIG = {
         "energy_budget": False,
     },
 }
+
+
+def _is_finite_number(value):
+    try:
+        return type(value) in (int, float) and isfinite(value)
+    except OverflowError:
+        return False
 
 
 def _merge_config(defaults, overrides, prefix=""):
@@ -66,11 +74,7 @@ def _merge_config(defaults, overrides, prefix=""):
         if isinstance(default, dict):
             value = _merge_config(default, value, name + ".")
         elif type(default) is float:
-            try:
-                valid = type(value) in (int, float) and isfinite(value)
-            except OverflowError:
-                valid = False
-            if not valid:
+            if not _is_finite_number(value):
                 raise ValueError(f"{name} must be a finite JSON number.")
         elif type(value) is not type(default):
             raise ValueError(f"{name} must be a {type(default).__name__}.")
@@ -100,6 +104,16 @@ def load_config(path=None, epoch_utc=None):
         for key in ("space_weather_csv", "sentinel1a_mass_history"):
             if config[key]:
                 config[key] = str(Path(path).resolve().parent / config[key])
+    reference = config["reference"]
+    if any(not isinstance(item, str) or not item.strip() for item in reference["paths"]):
+        raise ValueError("reference.paths must contain nonempty paths to .EOF files or directories.")
+    hours = reference["hours"]
+    if not hours or any(not _is_finite_number(hour) or hour <= 0 for hour in hours):
+        raise ValueError("reference.hours must contain positive, finite numbers.")
+    reference["hours"] = sorted(set(hours))
+    if path is not None:
+        reference["paths"] = [Path(path).resolve().parent / item for item in reference["paths"]]
+    reference["start_utc"] = parse_utc(reference["start_utc"], "reference.start_utc") if reference["start_utc"] else None
     if "gravity_model" not in overrides and set(ZONAL_TERMS).intersection(overrides.get("perturbations", {})):
         config["gravity_model"] = "zonal"
     if "atmosphere_model" not in overrides and config["space_weather_csv"]:
@@ -126,10 +140,7 @@ def load_config(path=None, epoch_utc=None):
     if config["output"]["save_plot"] and not config["output"]["plot_path"].strip():
         raise ValueError("output.plot_path must name a file when output.save_plot is true.")
     if epoch_utc is None:
-        try:
-            epoch_utc = datetime.fromisoformat(config["epoch_utc"].replace("Z", "+00:00"))
-        except ValueError as exc:
-            raise ValueError("epoch_utc needs an ISO 8601 date-time with a UTC offset.") from exc
+        epoch_utc = parse_utc(config["epoch_utc"], "epoch_utc")
 
     duration = config["duration_days"]
     isolation = config["isolation_days"]
@@ -154,3 +165,14 @@ def load_config(path=None, epoch_utc=None):
     if not 100 * float_info.epsilon <= solver["rtol"] < 1 or solver["atol"] <= 0:
         raise ValueError("Use 100 × machine epsilon <= solver.rtol < 1 and solver.atol > 0.")
     return config
+
+
+def parse_utc(value, setting):
+    """Parse a timezone-qualified ISO date-time."""
+    try:
+        instant = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError as exc:
+        raise ValueError(f"{setting} needs an ISO 8601 date-time with a UTC offset.") from exc
+    if instant.utcoffset() is None:
+        raise ValueError(f"{setting} needs an ISO 8601 date-time with a UTC offset.")
+    return instant.astimezone(timezone.utc)
