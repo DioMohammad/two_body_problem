@@ -47,15 +47,13 @@ def read_poeorb(path):
     return epochs, states
 
 
-def compare_reference(path, hours, gravity_model=DEFAULT_GRAVITY_MODEL):
-    """Propagate from the first observed state and compare at later reference epochs."""
+def load_reference(path, hours):
+    """Return reference epochs, elapsed seconds, and inertial SI states."""
     import astropy.units as u
     from astropy.coordinates import CartesianDifferential, CartesianRepresentation, GCRS, ITRS
     from astropy.time import Time
     from astropy.utils import iers
 
-    if gravity_model not in GRAVITY_MODELS:
-        raise ValueError(f"Unknown gravity model: {gravity_model}")
     if not isfinite(hours) or hours <= 0:
         raise ValueError("--hours must be positive and finite.")
     utc, states = read_poeorb(path)
@@ -83,6 +81,15 @@ def compare_reference(path, hours, gravity_model=DEFAULT_GRAVITY_MODEL):
         inertial = fixed.transform_to(GCRS(obstime=times))
     positions = inertial.cartesian.xyz.to_value(u.m).T
     velocities = inertial.velocity.d_xyz.to_value(u.m / u.s).T
+    return times, elapsed, positions, velocities
+
+
+def compare_reference(path, hours, gravity_model=DEFAULT_GRAVITY_MODEL):
+    """Propagate from the first observed state and compare at later reference epochs."""
+    if gravity_model not in GRAVITY_MODELS:
+        raise ValueError(f"Unknown gravity model: {gravity_model}")
+    times, elapsed, positions, velocities = load_reference(path, hours)
+    count = len(elapsed)
     initial = np.concatenate((positions[0], velocities[0]))
     epoch = times[0].to_datetime(timezone=timezone.utc)
     config = load_config()

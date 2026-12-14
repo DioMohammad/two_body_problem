@@ -18,6 +18,8 @@ _DEFAULT_CONFIG = {
     "duration_days": 30.0,
     "isolation_days": 7.0,
     "gravity_model": DEFAULT_GRAVITY_MODEL,
+    "space_weather_csv": "",
+    "sentinel1a_mass_history": "",
     "orbit": {
         "semi_major_axis_km": 7071.137,
         "eccentricity": 0.0001,
@@ -83,6 +85,10 @@ def load_config(path=None, epoch_utc=None):
     """Merge a partial JSON configuration with the built-in scenario."""
     overrides = {} if path is None else json.loads(Path(path).read_text(encoding="utf-8"))
     config = _merge_config(_DEFAULT_CONFIG, overrides)
+    if path is not None:
+        for key in ("space_weather_csv", "sentinel1a_mass_history"):
+            if config[key]:
+                config[key] = str(Path(path).resolve().parent / config[key])
     zonal_keys = {"J2", "J3", "J4", "J5", "J6"}
     legacy_switches = zonal_keys.intersection(overrides.get("perturbations", {}))
     if "gravity_model" not in overrides and legacy_switches:

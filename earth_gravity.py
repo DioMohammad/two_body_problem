@@ -30,7 +30,7 @@ class EGM2008Gravity:
         scale *= (-1.0)**order
         self._cosine = scale * data[:, 2]
         self._sine = scale * data[:, 3]
-        self._rotation = self._earth_rotation(epoch_utc, duration_seconds)
+        self.rotation = self.earth_rotation(epoch_utc, duration_seconds)
 
     @staticmethod
     def _load_coefficients():
@@ -53,13 +53,13 @@ class EGM2008Gravity:
         return header, data
 
     @staticmethod
-    def _earth_rotation(epoch_utc, duration_seconds):
+    def earth_rotation(epoch_utc, duration_seconds):
         try:
             import erfa
             from astropy.time import Time, TimeDelta
             from astropy.utils import iers
         except ImportError as exc:
-            raise RuntimeError("The EGM2008 gravity model requires Astropy. Install it with python -m pip install astropy.") from exc
+            raise RuntimeError("Earth orientation requires Astropy. Install it with python -m pip install astropy.") from exc
 
         # Interpolate time-dependent GCRS-to-ITRS rotations between 120 s knots.
         elapsed = np.linspace(0.0, duration_seconds, max(3, ceil(duration_seconds / 120)) + 1)
@@ -119,18 +119,18 @@ class EGM2008Gravity:
         return self.mu / radius**2 * (radial * unit_r + north * unit_north + east * unit_east)
 
     def acceleration(self, t, position):
-        rotation = self._rotation(t)
+        rotation = self.rotation(t)
         perturbation = rotation.T @ self._perturbing_acceleration(rotation @ position)
         return -self.mu * position / np.linalg.norm(position)**3 + perturbation
 
     def potential_energy(self, times, positions):
         """Return the specific gravity potential at inertial positions and times."""
-        fixed = np.einsum("...ij,...j->...i", self._rotation(times), positions)
+        fixed = np.einsum("...ij,...j->...i", self.rotation(times), positions)
         central = -self.mu / np.linalg.norm(positions, axis=-1)
         return central - self._positive_perturbing_potential(fixed)
 
     def rotation_power(self, t, position):
         """Return the explicit time derivative of the specific gravity potential."""
-        fixed = self._rotation(t) @ position
-        rate = self._rotation(t, 1) @ position
+        fixed = self.rotation(t) @ position
+        rate = self.rotation(t, 1) @ position
         return -np.dot(self._perturbing_acceleration(fixed), rate)
