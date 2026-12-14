@@ -1,48 +1,19 @@
-"""
-Sentinel-1A LEO Orbit Simulation  —  v2.0.8
-=============================================
-Force models: EGM2008 degree/order 20 or J2–J6, atmospheric drag, and solar radiation pressure
-
-v2.0.7: Added rotating EGM2008 gravity through degree and order 20.
-v2.0.6: Added validated JSON settings and a separate Sentinel-1A reference comparison.
-v2.0.5: Preserved orbital phase in circular and equatorial element conversions.
-v2.0.4: Compared complete-orbit averages and reported the specific work of drag and SRP.
-v2.0.3: Updated the Harris-Priester atmosphere and added an epoch-based J2000 Sun model.
-v2.0.2: Corrected eclipse crossing counts and computed eclipse fraction from elapsed time.
-v2.0.1: Corrected the acceleration directions of J3, J5, J6 and solar radiation pressure.
-
-Earlier changes:
-  1. Earth rotation in drag: V_rel = V - omega_Earth x R
-  2. Sun radius in meters in shadow model (was km in MATLAB)
-  3. Harris-Priester table built once as module-level interpolators
-  4. sun_position() called once per ODE step (shared by drag & SRP)
-  5. Standard mu constant (no G*M floating-point loss)
-  6. Variable 'y' shadowing eliminated (renamed y_c)
-  7. Shadow geometry fixed (perpendicular distance method)
-  8. penumbra_fraction: smooth linear transition (no sqrt cusp)
-  9. shadow_event: squared-distance comparison (no sqrt, no cusp)
- 10. ICs reverted to original (e=0.0001, omega=0) — frozen orbit formula was wrong
- 11. Isolation test added final-window averaging, superseded in v2.0.4.
- 12. All plots downsampled uniformly to avoid black fills
- 13. RAAN plotted with np.unwrap (no spike at t=0)
-"""
+"""Numerical orbit propagation with configurable gravity and surface forces."""
 
 import argparse
 from functools import partial
 from math import asin, cos, exp, radians, sin, sqrt
+from pathlib import Path
+from time import perf_counter
 
 import numpy as np
 from scipy.integrate import simpson, solve_ivp
-from scipy.signal import find_peaks
-import matplotlib.pyplot as plt
-from mpl_toolkits.mplot3d import Axes3D
-import time
 
 from earth_gravity import EGM2008Gravity
-from orbit_config import DEFAULT_EPOCH_UTC, J2000_REFERENCE, SECONDS_PER_DAY, epoch_offset_days, load_config
+from orbit_config import DEFAULT_EPOCH_UTC, J2000_REFERENCE, SECONDS_PER_DAY, ZONAL_TERMS, epoch_offset_days, load_config
 from orbit_environment import DEFAULT_SURFACE_MODELS, build_surface_models
 
-VERSION = "2.0.8"
+VERSION = "2.0.9"
 
 # ──────────────────────────────────────────────────────────
 #  PHYSICAL CONSTANTS
@@ -62,7 +33,6 @@ WGS84_FLATTENING = 1 / 298.257223563
 WGS84_ECCENTRICITY_SQUARED = WGS84_FLATTENING * (2 - WGS84_FLATTENING)
 
 # Epoch for calls that use the default nominal scenario.
-_J2000_REFERENCE = J2000_REFERENCE
 _DEFAULT_EPOCH_DAYS = (DEFAULT_EPOCH_UTC - J2000_REFERENCE).total_seconds() / SECONDS_PER_DAY
 
 # ──────────────────────────────────────────────────────────
@@ -237,7 +207,9 @@ def eclipse_statistics(solution, event=shadow_event):
 
 def nonconservative_accelerations(t, R, V, r, sat, flags, epoch_days, surface_models=None):
     """Return drag and solar radiation pressure accelerations [m/s^2]."""
-    # Sun position — computed once, shared by drag and SRP
+    if not (flags['drag'] or flags['SRP']):
+        return np.zeros(3), np.zeros(3)
+
     R_sun = sun_position(t, epoch_days)
     models = surface_models or DEFAULT_SURFACE_MODELS
     profile = models.spacecraft
@@ -245,7 +217,7 @@ def nonconservative_accelerations(t, R, V, r, sat, flags, epoch_days, surface_mo
     V_rel = V - np.cross(np.array([0., 0., OMEGA_E]), R)
     sun_to_sat = R - R_sun
     distance_to_sun = np.linalg.norm(sun_to_sat)
-    if profile is not None and (flags['drag'] or flags['SRP']):
+    if profile is not None:
         normals = profile.normals(t, R, V, V_rel, -sun_to_sat / distance_to_sun)
 
     # Atmospheric drag relative to the rotating atmosphere.
@@ -532,318 +504,192 @@ def propagate(initial_state, duration_seconds, sat, flags, epoch_days, rtol, ato
 
 
 def run_isolation(initial_state, sat, flags, epoch_days, days, solver, orbit_event, earth_gravity=None, surface_models=None):
-    """Print the changes between complete-orbit averages for each force case."""
-    j2_only = dict.fromkeys(flags, False) | {"J2": True}
-    cases = {"J2_only": j2_only}
-    cases.update({f"J2+{force}": j2_only | {force: True}
-                  for force in flags if force != "J2"})
-    cases["all"] = flags
+    """Compare the active perturbations over complete orbits."""
+    baseline = dict.fromkeys(flags, False)
+    baseline["J2"] = earth_gravity is None and flags["J2"]
+    if earth_gravity is not None:
+        baseline_name = "EGM2008"
+        terms = ("drag", "SRP")
+    else:
+        baseline_name = "J2" if baseline["J2"] else "Central"
+        terms = (*ZONAL_TERMS[1:], "drag", "SRP")
 
-    print(f"\n[PERTURBATION ISOLATION — {days:g} days, first vs. last complete orbit]")
-    print(f"  {'Case':<12} {'Δe_mean':>12} {'Δa_mean[km]':>14} {'Δperi_mean[km]':>16}")
+    cases = {baseline_name: baseline}
+    cases.update({f"{baseline_name}+{term}": baseline | {term: True} for term in terms if flags[term]})
+    if len(cases) > 2:
+        cases["All selected"] = flags
+    mu = MU if earth_gravity is None else earth_gravity.mu
+
+    print(f"Force comparison over {days:g} days (last minus first complete orbit)")
+    print(f"  {'Case':<16} {'Δe':>12} {'Δa [km]':>12} {'Δperigee [km]':>15}")
     for name, forces in cases.items():
-        gravity = earth_gravity if name == "all" else None
         try:
             solution = propagate(
                 initial_state, days * SECONDS_PER_DAY, sat, forces, epoch_days,
                 max(solver["rtol"], 1e-10), max(solver["atol"], 1e-12), events=orbit_event,
-                earth_gravity=gravity, surface_models=surface_models,
+                earth_gravity=earth_gravity, surface_models=surface_models,
             )
         except (RuntimeError, ValueError) as exc:
             raise RuntimeError(f"Isolation case {name} failed: {exc}") from exc
-        change = orbit_mean_change(solution, solution.t_events[0], MU if gravity is None else gravity.mu)
+        change = orbit_mean_change(solution, solution.t_events[0], mu)
         if change is None:
-            print(f"  {name:<12} Fewer than two complete orbits")
+            print(f"  {name:<16} Fewer than two complete orbits")
             continue
         a_change, e_change, perigee_change, _ = change
-        print(f"  {name:<12} {e_change:>+12.8f} {a_change / 1e3:>+14.6f} {perigee_change / 1e3:>+16.6f}")
+        print(f"  {name:<16} {e_change:>+12.8f} {a_change / 1e3:>+12.6f} {perigee_change / 1e3:>+15.6f}")
+
+
+def plot_orbit(times, positions, diagnostics, title, output):
+    import matplotlib.pyplot as plt
+
+    fig = plt.figure(figsize=(16, 10), layout="constrained")
+    fig.suptitle(title, fontsize=13)
+    trajectory = fig.add_subplot(3, 3, 1, projection="3d")
+    xyz = positions / 1e3
+    trajectory.plot(*xyz.T, color="tab:blue", linewidth=0.4)
+    longitude, colatitude = np.mgrid[0:2 * np.pi:40j, 0:np.pi:20j]
+    radius = R_EARTH / 1e3
+    trajectory.plot_surface(
+        radius * np.cos(longitude) * np.sin(colatitude),
+        radius * np.sin(longitude) * np.sin(colatitude),
+        radius * np.cos(colatitude),
+        color="cyan", alpha=0.25, linewidth=0,
+    )
+    trajectory.scatter(*xyz[0], color="green", label="Start")
+    trajectory.scatter(*xyz[-1], color="red", label="End")
+    trajectory.set(title="3D trajectory", xlabel="X [km]", ylabel="Y [km]", zlabel="Z [km]")
+    trajectory.legend(fontsize=7)
+
+    samples = np.linspace(0, len(times) - 1, min(len(times), 3000), dtype=int)
+    time_days = times[samples] / SECONDS_PER_DAY
+    for index, (label, values) in enumerate(diagnostics, start=2):
+        axis = fig.add_subplot(3, 3, index)
+        axis.plot(time_days, values[samples], linewidth=0.8)
+        axis.set(xlabel="Time [days]", ylabel=label)
+        axis.grid(alpha=0.3)
+
+    if output["save_plot"]:
+        path = Path(output["plot_path"])
+        fig.savefig(path, dpi=150)
+        print(f"Plot saved: {path}")
+    if output["show_plot"]:
+        plt.show()
+    plt.close(fig)
 
 
 def main(epoch_utc=None, *, config_path=None, make_plot=True):
     config = load_config(config_path, epoch_utc)
     epoch_utc = config["epoch_utc"]
-    T_days = config["duration_days"]
-    T_seconds = T_days * SECONDS_PER_DAY
-    epoch_days = epoch_offset_days(epoch_utc, T_seconds)
+    duration_days = config["duration_days"]
+    duration = duration_days * SECONDS_PER_DAY
+    epoch_days = epoch_offset_days(epoch_utc, duration)
     sat = config["spacecraft"]
     flags = config["perturbations"]
-    solver = config["solver"]
+    output = config["output"]
+    isolation_days = config["isolation_days"]
 
     orbit = config["orbit"]
-    a_0 = orbit["semi_major_axis_km"] * 1e3
-    e_0 = orbit["eccentricity"]
-    # The spherical Earth used by the orbital report bounds the input orbit.
-    if not np.isfinite(a_0) or a_0 * (1.0 - e_0) <= R_EARTH:
+    a0 = orbit["semi_major_axis_km"] * 1e3
+    e0 = orbit["eccentricity"]
+    if not np.isfinite(a0) or a0 * (1.0 - e0) <= R_EARTH:
         raise ValueError("The orbit's perigee must be above the Earth's equatorial radius.")
-    angles = np.radians([orbit["inclination_deg"], orbit["raan_deg"],
-                         orbit["argument_of_perigee_deg"], orbit["true_anomaly_deg"]])
-    earth_gravity = None
-    duration = max(T_seconds, config["isolation_days"] * SECONDS_PER_DAY)
-    if config["gravity_model"] == "egm2008":
-        earth_gravity = EGM2008Gravity(epoch_utc, duration)
-    surface_models = build_surface_models(config, duration, earth_gravity)
-    mu = MU if earth_gravity is None else earth_gravity.mu
-    R0, V0 = oe2rv(a_0, e_0, *angles, mu=mu)
-    y0 = np.concatenate([R0, V0])
-    orbit_event = make_orbit_event(R0, V0)
-    shadow_at_epoch = partial(shadow_event, epoch_days=epoch_days)
-    umbra_contact = partial(shadow_at_epoch, contact=-1)
-    sunlight_contact = partial(shadow_at_epoch, contact=1)
+    angles = np.radians([orbit[key] for key in ("inclination_deg", "raan_deg",
+                                               "argument_of_perigee_deg", "true_anomaly_deg")])
 
-    if config["isolation_days"] > 0:
-        run_isolation(y0, sat, flags, epoch_days, config["isolation_days"], solver, orbit_event,
+    model_duration = max(duration, isolation_days * SECONDS_PER_DAY)
+    earth_gravity = None
+    if config["gravity_model"] == "egm2008":
+        earth_gravity = EGM2008Gravity(epoch_utc, model_duration)
+    surface_models = build_surface_models(config, model_duration, earth_gravity)
+    mu = MU if earth_gravity is None else earth_gravity.mu
+    position0, velocity0 = oe2rv(a0, e0, *angles, mu=mu)
+    initial_state = np.concatenate((position0, velocity0))
+    orbit_event = make_orbit_event(position0, velocity0)
+    shadow = partial(shadow_event, epoch_days=epoch_days)
+    events = (shadow, orbit_event)
+    if output["energy_budget"] and flags["SRP"]:
+        events += (partial(shadow, contact=-1), partial(shadow, contact=1))
+
+    zonal = ", ".join(term for term in ZONAL_TERMS if flags[term])
+    gravity_label = "EGM2008 (20 × 20)" if earth_gravity is not None else zonal or "Central only"
+    atmosphere = "NRLMSIS 2.0" if config["atmosphere_model"] == "nrlmsis2" else "Harris–Priester"
+    spacecraft = "Sentinel-1A box and solar wings" if config["spacecraft_model"] == "sentinel1a" else "Constant mass and areas"
+    print(f"Two-Body Orbit Simulator v{VERSION} | {duration_days:g} days from {epoch_utc.isoformat()}")
+    print(f"Gravity: {gravity_label} | Drag: {atmosphere if flags['drag'] else 'off'} | "
+          f"SRP: {'on' if flags['SRP'] else 'off'}")
+    print(f"Spacecraft: {spacecraft}")
+
+    if isolation_days:
+        run_isolation(initial_state, sat, flags, epoch_days, isolation_days, config["solver"], orbit_event,
                       earth_gravity, surface_models)
 
-    print(f"\nStarting integration for {T_days:g} days...")
-    t_start = time.time()
-    sol = propagate(
-        y0, T_seconds, sat, flags, epoch_days, **solver,
-        events=(shadow_at_epoch, orbit_event, umbra_contact, sunlight_contact), earth_gravity=earth_gravity,
-        surface_models=surface_models,
+    print("Integrating orbit...", flush=True)
+    time_start = perf_counter()
+    solution = propagate(
+        initial_state, duration, sat, flags, epoch_days, **config["solver"],
+        events=events, earth_gravity=earth_gravity, surface_models=surface_models,
     )
-    elapsed = time.time() - t_start
-    print(f"Integration complete in {elapsed:.2f} seconds.")
-    print(f"Total time points: {len(sol.t):,}")
+    elapsed = perf_counter() - time_start
+    times = solution.t
+    positions, velocities = solution.y[:3].T, solution.y[3:].T
+    altitude_km = (np.linalg.norm(positions, axis=1) - R_EARTH) / 1e3
+    a, e, inc, raan, omega, nu = batch_rv2oe(positions, velocities, mu).T
+    raan_deg = np.degrees(np.unwrap(raan))
+    mean_change = orbit_mean_change(solution, solution.t_events[1], mu)
+    eclipse_seconds, _ = eclipse_statistics(solution, shadow)
 
-    # ── Extract ───────────────────────────────
-    t      = sol.t
-    R      = sol.y[:3].T
-    V      = sol.y[3:].T
-    r_mag  = np.linalg.norm(R, axis=1)
-    v_mag  = np.linalg.norm(V, axis=1)
-    alt    = (r_mag - R_EARTH) / 1e3
+    print(f"Completed in {elapsed:.2f} s ({len(times) - 1:,} integration steps)")
+    print(f"Altitude range: {altitude_km.min():.3f}–{altitude_km.max():.3f} km | Final: {altitude_km[-1]:.3f} km")
+    print(f"Final orbit: a={a[-1] / 1e3:.3f} km, e={e[-1]:.7f}, i={np.degrees(inc[-1]):.6f} deg")
+    if mean_change is not None:
+        a_change, _, perigee_change, altitude_change = mean_change
+        print(f"Last minus first complete orbit (mean): Δa={a_change:+.1f} m, "
+              f"Δperigee={perigee_change:+.1f} m, Δaltitude={altitude_change:+.1f} m")
+    print(f"RAAN drift (J2000): {(raan_deg[-1] - raan_deg[0]) / duration_days:+.6f} deg/day | "
+          f"Eclipse (<50% illumination): {100 * eclipse_seconds / duration:.2f}%")
 
-    profile = surface_models.spacecraft
-    m = sat['m'] if profile is None else np.array([profile.mass(seconds) for seconds in t])
-    eps_t  = specific_mechanical_energy(R, V, flags, times=t, earth_gravity=earth_gravity)
-    E_tot  = m * eps_t
-    L      = np.cross(R, np.asarray(m)[..., None] * V)
-    L_mag  = np.linalg.norm(L, axis=1)
-
-    print("Computing orbital elements...")
-    OE      = batch_rv2oe(R, V, mu)
-    a_t     = OE[:,0]/1e3
-    e_t     = OE[:,1]
-    i_t     = np.degrees(OE[:,2])
-    Omega_t = np.degrees(OE[:,3])
-    omega_t = np.degrees(OE[:,4])
-    nu_t    = np.degrees(OE[:,5])
-    phase_t = (omega_t + nu_t) % 360
-
-    T_orbit      = 2*np.pi*np.sqrt((a_t*1e3)**3/mu)
-    Omega_unwrap = np.unwrap(np.radians(Omega_t)) * 180/np.pi
-    raan_rate    = (Omega_unwrap[-1] - Omega_unwrap[0]) / T_days
-
-    r_peri = a_t*(1-e_t) - R_EARTH/1e3
-    r_apo  = a_t*(1+e_t) - R_EARTH/1e3
-
-    E_var  = (E_tot.max()-E_tot.min()) / abs(E_tot.mean()) * 100
-    L_var  = (L_mag.max()-L_mag.min()) /     L_mag.mean()  * 100
-    mean_change = orbit_mean_change(sol, sol.t_events[1], mu)
-    work = nonconservative_work(sol, sat, flags, epoch_days, sol.t_events[2:], earth_gravity=earth_gravity,
-                                surface_models=surface_models)
-    drag_work, srp_work = work[:2]
-    eps_change = eps_t[-1] - eps_t[0]
-    energy_residual = eps_change - work.sum()
-
-    eclipse_seconds, n_crossings = eclipse_statistics(sol, shadow_at_epoch)
-    eclipse_frac = 100 * eclipse_seconds / (t[-1] - t[0])
-
-    alt_sm  = np.convolve(alt, np.ones(max(1,len(t)//5000))/max(1,len(t)//5000), mode='same')
-    peaks,_ = find_peaks(alt_sm);  troughs,_ = find_peaks(-alt_sm)
-    osc_amp = np.mean(alt_sm[peaks])-np.mean(alt_sm[troughs]) if len(peaks)>0 and len(troughs)>0 else 0
-
-    dt_arr = np.diff(t)
-
-    # ── Diagnostic report ─────────────────────
-    print(f"\n{'='*57}")
-    print(f"  Sentinel-1A LEO Simulation — Diagnostic Report v{VERSION}")
-    print(f"{'='*57}")
-
-    print(f"\n[INTEGRATION]")
-    print(f"  Epoch (UTC)       : {epoch_utc.isoformat()}")
-    print("  Reference frame  : J2000-aligned inertial axes")
-    gravity_label = "Zonal J2–J6" if earth_gravity is None else "EGM2008 degree/order 20"
-    print(f"  Gravity model     : {gravity_label}")
-    atmosphere = "Harris–Priester" if surface_models.atmosphere is None else "NRLMSIS 2.0"
-    spacecraft = "Constant mass and areas" if profile is None else "Sentinel-1A box and solar wings"
-    print(f"  Atmosphere        : {atmosphere}")
-    print(f"  Spacecraft model  : {spacecraft}")
-    if profile is not None:
-        print(f"  Initial mass      : {profile.mass(0):.3f} kg")
-    print(f"  Duration          : {T_days:g} days  ({T_seconds:.0f} s)")
-    print(f"  Total ODE steps   : {len(sol.t):,}")
-    print(f"  Avg step size     : {T_seconds/len(sol.t):.2f} s")
-    print(f"  ODE success       : {sol.success}  |  {sol.message}")
-
-    print(f"\n[INITIAL STATE]")
-    print(f"  Position ECI [km] : [{R[0,0]/1e3:.2f}, {R[0,1]/1e3:.2f}, {R[0,2]/1e3:.2f}]")
-    print(f"  Velocity ECI [m/s]: [{V[0,0]:.4f}, {V[0,1]:.4f}, {V[0,2]:.4f}]")
-    print(f"  Altitude          : {alt[0]:.4f} km")
-    print(f"  Speed             : {v_mag[0]:.4f} m/s")
-    print(f"  Semi-major axis   : {a_t[0]:.4f} km")
-    print(f"  Eccentricity      : {e_t[0]:.8f}")
-    print(f"  Inclination       : {i_t[0]:.6f} deg")
-    print(f"  RAAN (Ω)          : {Omega_t[0]:.6f} deg")
-    print(f"  Arg. of perigee(ω): {omega_t[0]:.6f} deg")
-    print(f"  Orbital period    : {T_orbit[0]:.2f} s  ({T_orbit[0]/60:.2f} min)")
-
-    print(f"\n[FINAL STATE]")
-    print(f"  Altitude          : {alt[-1]:.4f} km")
-    print(f"  Speed             : {v_mag[-1]:.4f} m/s")
-    print(f"  Semi-major axis   : {a_t[-1]:.4f} km")
-    print(f"  Eccentricity      : {e_t[-1]:.8f}")
-    print(f"  Inclination       : {i_t[-1]:.6f} deg")
-    print(f"  RAAN (Ω)          : {Omega_t[-1]:.6f} deg")
-    print(f"  Orbital period    : {T_orbit[-1]:.2f} s  ({T_orbit[-1]/60:.2f} min)")
-
-    print(f"\n[ORBITAL VARIATION  (min / max / Δ final-initial)]")
-    print(f"  Altitude [km]     : {alt.min():.3f} / {alt.max():.3f} / Δ{alt[-1]-alt[0]:.3f}")
-    print(f"  Semi-major [km]   : {a_t.min():.3f} / {a_t.max():.3f} / Δ{a_t[-1]-a_t[0]:.3f}")
-    print(f"  Eccentricity      : {e_t.min():.8f} / {e_t.max():.8f} / Δ{e_t[-1]-e_t[0]:.8f}")
-    print(f"  Inclination [deg] : {i_t.min():.6f} / {i_t.max():.6f} / Δ{i_t[-1]-i_t[0]:.6f}")
-    print(f"  Perigee alt [km]  : {r_peri.min():.3f} / {r_peri.max():.3f} / Δ{r_peri[-1]-r_peri[0]:.3f}")
-    print(f"  Apogee alt [km]   : {r_apo.min():.3f} / {r_apo.max():.3f} / Δ{r_apo[-1]-r_apo[0]:.3f}")
-    print(f"  Oscillation amp.  : {osc_amp:.3f} km")
-
-    print(f"\n[PERTURBATION EFFECTS]")
-    print(f"  RAAN drift        : {raan_rate:+.6f} deg/day  (theory SSO: +0.9856)")
-    print(f"  RAAN total change : {Omega_unwrap[-1]-Omega_unwrap[0]:+.4f} deg")
-    if mean_change is None:
-        print("  Mean orbit change : Fewer than two complete orbits")
-    else:
-        a_change, _, peri_change, alt_change = mean_change
-        print("  Mean change      : Last minus first complete orbit")
-        print(f"  Mean semi-major Δ: {a_change / 1e3:+.6f} km")
-        print(f"  Mean perigee Δ   : {peri_change / 1e3:+.6f} km")
-        print(f"  Mean altitude Δ  : {alt_change / 1e3:+.6f} km")
-    print(f"  Eclipse fraction  : {eclipse_frac:.2f} %  (<50% illumination, {eclipse_seconds / 3600:.2f} h)")
-
-    print(f"\n[ENERGY AND ANGULAR MOMENTUM]")
-    print(f"  Spec. energy init : {eps_t[0]:.4f} J/kg")
-    print(f"  Spec. energy final: {eps_t[-1]:.4f} J/kg")
-    print(f"  Spec. energy Δ    : {eps_change:+.6f} J/kg")
-    print(f"  Drag work         : {drag_work:+.6f} J/kg")
-    print(f"  SRP work          : {srp_work:+.6f} J/kg")
-    if earth_gravity is not None:
-        print(f"  Rotating gravity  : {work[2]:+.6f} J/kg (work)")
-    print(f"  Mean drag power   : {drag_work / (t[-1] - t[0]):+.6e} W/kg")
-    print(f"  Energy residual   : {energy_residual:+.6e} J/kg (energy change minus work)")
-    print(f"  Total energy var. : {E_tot.max()-E_tot.min():.6e} J  ({E_var:.6e} %)")
-    print(f"  Ang. mom. var.    : {L_mag.max()-L_mag.min():.6e} kg·m²/s  ({L_var:.6e} %)")
-
-    print(f"\n[NUMERICAL QUALITY]")
-    print(f"  Min step size     : {dt_arr.min():.6e} s")
-    print(f"  Steps under 1s    : {np.sum(dt_arr < 1)}  "
-          f"({'OK — event bisection' if np.sum(dt_arr<1) < 20 else 'WARNING'})")
-    print(f"  Steps under 10s   : {np.sum(dt_arr < 10)}")
-    print(f"  Max step size     : {dt_arr.max():.4f} s")
-    print(f"  Mean step size    : {dt_arr.mean():.4f} s")
-    print(f"  Step size std     : {dt_arr.std():.4f} s")
-    print(f"  rtol / atol       : {solver['rtol']:.3g} / {solver['atol']:.3g}")
-    print(f"  Shadow crossings  : {n_crossings}  (50% illumination threshold)")
-    print(f"{'='*57}\n")
-
-    if not make_plot:
-        return
-
-    # ── Plots ─────────────────────────────────
-    t_days = t / 86400
-
-    # FIX: uniform downsampling for all dense plots
-    step   = max(1, len(t) // 3000)
-    tp     = t_days[::step]
-    altp   = alt[::step]
-    vp     = v_mag[::step]
-    ap     = a_t[::step]
-    ep     = e_t[::step]
-    ip     = i_t[::step]
-    Op     = Omega_unwrap[::step]   # FIX: use unwrapped RAAN
-    phasep = phase_t[::step]
-    epsp   = eps_t[::step]
-
-    flag_str = f"{gravity_label}, Drag={flags['drag']}, SRP={flags['SRP']}"
-    fig = plt.figure(figsize=(16, 10))
-    fig.suptitle(f"Sentinel-1A Orbit — {T_days:g} days  ({flag_str})", fontsize=13)
-
-    # 1 — 3D trajectory (no downsampling needed — lw handles it)
-    ax1 = fig.add_subplot(3, 3, 1, projection='3d')
-    ax1.plot(R[:,0]/1e3, R[:,1]/1e3, R[:,2]/1e3, 'b', lw=0.3)
-    u_s, v_s = np.mgrid[0:2*np.pi:40j, 0:np.pi:20j]
-    ax1.plot_surface(R_EARTH/1e3*np.cos(u_s)*np.sin(v_s),
-                     R_EARTH/1e3*np.sin(u_s)*np.sin(v_s),
-                     R_EARTH/1e3*np.cos(v_s),
-                     color='cyan', alpha=0.25, linewidth=0)
-    ax1.scatter(*R[0]/1e3,  color='green', s=40, zorder=5, label='Start')
-    ax1.scatter(*R[-1]/1e3, color='red',   s=40, zorder=5, label='End')
-    ax1.set_xlabel('X [km]'); ax1.set_ylabel('Y [km]'); ax1.set_zlabel('Z [km]')
-    ax1.set_title('3D Trajectory'); ax1.legend(fontsize=7)
-
-    # 2 — Altitude
-    ax2 = fig.add_subplot(3, 3, 2)
-    ax2.plot(tp, altp, 'b', lw=0.8)
-    ax2.set_xlabel('Time [days]'); ax2.set_ylabel('Altitude [km]')
-    ax2.set_title('Altitude vs Time'); ax2.grid(True)
-
-    # 3 — Speed
-    ax3 = fig.add_subplot(3, 3, 3)
-    ax3.plot(tp, vp, 'r', lw=0.8)
-    ax3.set_xlabel('Time [days]'); ax3.set_ylabel('Speed [m/s]')
-    ax3.set_title('Speed vs Time'); ax3.grid(True)
-
-    # 4 — Semi-major axis
-    ax4 = fig.add_subplot(3, 3, 4)
-    ax4.plot(tp, ap, 'k', lw=0.8)
-    ax4.set_xlabel('Time [days]'); ax4.set_ylabel('Semi-major axis [km]')
-    ax4.set_title('Osculating Semi-major Axis'); ax4.grid(True)
-
-    # 5 — Eccentricity
-    ax5 = fig.add_subplot(3, 3, 5)
-    ax5.plot(tp, ep, 'm', lw=0.8)
-    ax5.set_xlabel('Time [days]'); ax5.set_ylabel('Eccentricity')
-    ax5.set_title('Eccentricity Evolution'); ax5.grid(True)
-
-    # 6 — Inclination
-    ax6 = fig.add_subplot(3, 3, 6)
-    ax6.plot(tp, ip, 'g', lw=0.8)
-    ax6.set_xlabel('Time [days]'); ax6.set_ylabel('Inclination [deg]')
-    ax6.set_title('Inclination Evolution'); ax6.grid(True)
-
-    # 7 — RAAN (unwrapped, no spike)
-    ax7 = fig.add_subplot(3, 3, 7)
-    ax7.plot(tp, Op, 'c', lw=0.8)
-    ax7.set_xlabel('Time [days]'); ax7.set_ylabel('RAAN [deg]')
-    ax7.set_title('RAAN (Ω) — unwrapped'); ax7.grid(True)
-
-    # 8 — Argument of latitude for inclined orbits, along-motion longitude for equatorial orbits
-    ax8 = fig.add_subplot(3, 3, 8)
-    ax8.plot(tp, phasep, color=(0.8, 0.4, 0), lw=0.8)
-    ax8.set_xlabel('Time [days]'); ax8.set_ylabel('Orbital Phase [deg]')
-    ax8.set_title('Orbital Phase (ω + ν)'); ax8.grid(True)
-
-    # 9 — Specific mechanical energy including zonal potential
-    ax9 = fig.add_subplot(3, 3, 9)
-    ax9.plot(tp, epsp/1e6, color=(0.5, 0, 0.5), lw=0.8)
-    ax9.set_xlabel('Time [days]'); ax9.set_ylabel('Specific Energy [MJ/kg]')
-    ax9.set_title('Specific Mechanical Energy'); ax9.grid(True)
-
-    plt.tight_layout()
-    out = f'sentinel1a_orbit_v{VERSION}.png'
-    plt.savefig(out, dpi=150, bbox_inches='tight')
-    print(f"Plot saved to: {out}")
-    plt.show()
+    plot_enabled = make_plot and (output["save_plot"] or output["show_plot"])
+    if plot_enabled or output["energy_budget"]:
+        energy = specific_mechanical_energy(positions, velocities, flags, times=times, earth_gravity=earth_gravity)
+    if output["energy_budget"]:
+        work = nonconservative_work(solution, sat, flags, epoch_days, solution.t_events[2:],
+                                    earth_gravity=earth_gravity, surface_models=surface_models)
+        delta = energy[-1] - energy[0]
+        print(f"Specific energy change: {delta:+.6f} J/kg | Energy balance residual: {delta - work.sum():+.6e} J/kg")
+        if flags["drag"]:
+            print(f"Drag work: {work[0]:+.6f} J/kg")
+        if flags["SRP"]:
+            print(f"SRP work: {work[1]:+.6f} J/kg")
+        if earth_gravity is not None:
+            print(f"Rotating gravity work: {work[2]:+.6f} J/kg")
+    if plot_enabled:
+        diagnostics = (
+            ("Altitude [km]", altitude_km),
+            ("Speed [m/s]", np.linalg.norm(velocities, axis=1)),
+            ("Osculating semi-major axis [km]", a / 1e3),
+            ("Eccentricity", e),
+            ("Inclination [deg]", np.degrees(inc)),
+            ("RAAN, unwrapped [deg]", raan_deg),
+            ("Orbital phase [deg]", np.degrees(omega + nu) % 360),
+            ("Specific energy [MJ/kg]", energy / 1e6),
+        )
+        plot_orbit(times, positions, diagnostics, f"Orbit over {duration_days:g} days | {gravity_label}", output)
 
 
 def cli():
     parser = argparse.ArgumentParser(description="Propagate a bound Earth orbit.")
-    parser.add_argument("--config", type=str, help="Path to a JSON configuration file.")
+    parser.add_argument("--config", type=Path, help="JSON configuration (defaults to orbit_settings.json).")
     parser.add_argument("--no-plot", action="store_true", help="Run without saving or displaying a plot.")
     args = parser.parse_args()
+    default_path = Path(__file__).with_name("orbit_settings.json")
+    config_path = args.config
+    if config_path is None and default_path.is_file():
+        config_path = default_path
     try:
-        main(config_path=args.config, make_plot=not args.no_plot)
+        main(config_path=config_path, make_plot=not args.no_plot)
     except (OSError, ValueError, RuntimeError) as exc:
         parser.exit(1, f"Simulation error: {exc}\n")
 
 
-if __name__ == '__main__':
+if __name__ == "__main__":
     cli()

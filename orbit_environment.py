@@ -173,8 +173,11 @@ DEFAULT_SURFACE_MODELS = SurfaceModels(None, None)
 
 def build_surface_models(config, duration_seconds, earth_gravity):
     """Build only the force options used by the configured propagation."""
-    atmosphere_path = config["space_weather_csv"]
-    mass_path = config["sentinel1a_mass_history"]
+    flags = config["perturbations"]
+    use_msis = flags["drag"] and config["atmosphere_model"] == "nrlmsis2"
+    use_surfaces = (flags["drag"] or flags["SRP"]) and config["spacecraft_model"] == "sentinel1a"
+    atmosphere_path = config["space_weather_csv"] if use_msis else ""
+    mass_path = config["sentinel1a_mass_history"] if use_surfaces else ""
     if not atmosphere_path and not mass_path:
         return DEFAULT_SURFACE_MODELS
 

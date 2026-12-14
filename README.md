@@ -1,6 +1,6 @@
-# Two-Body Orbit Simulator · v2.0.8
+# Two-Body Orbit Simulator · v2.0.9
 
-A Python simulator for predicting a spacecraft's 3D position and velocity in Earth orbit. It converts initial orbital elements into an inertial Cartesian state and integrates it with SciPy's adaptive DOP853 solver. The example is a nearly circular, Sentinel-1A-like orbit. The program reports orbital changes, eclipse time and an energy budget, and saves a trajectory and diagnostics plot as `sentinel1a_orbit_v2.0.8.png`.
+A Python simulator for predicting a spacecraft's 3D position and velocity in Earth orbit. It converts initial orbital elements into an inertial Cartesian state and integrates it with SciPy's adaptive DOP853 solver. The default example is a nearly circular, Sentinel-1A-like orbit. The terminal summarizes the forces, orbital changes and eclipse fraction.
 
 ## Force models
 
@@ -22,13 +22,45 @@ python -m pip install numpy scipy matplotlib astropy
 python two_body_problem.py
 ```
 
-Install `pymsis` to enable NRLMSIS 2.0. For the combined model, save the following as `orbit.json`. The two data paths are relative to the JSON file. Add either field independently to select just that upgrade.
+## Configuration
+
+Edit [orbit_settings.json](orbit_settings.json) to select the models, perturbations, initial orbit, spacecraft properties, solver tolerances and output. The simulator loads this file automatically. Use `--config orbit.json` to use another file. Partial configurations and the v2.0.8 data-path options remain supported.
+
+| Setting | Options |
+| --- | --- |
+| `gravity_model` | `egm2008` or `zonal`. EGM2008 includes the zonal and nonzonal terms through degree and order 20. Use `zonal` for individual J2–J6 switches. Central gravity remains active when every perturbation is disabled. |
+| `atmosphere_model` | `harris_priester` or `nrlmsis2`. NRLMSIS 2.0 with drag requires `pymsis` and `space_weather_csv`. |
+| `spacecraft_model` | `constant` or `sentinel1a`. The Sentinel-1A surface model uses `sentinel1a_mass_history` when drag or SRP is enabled. |
+| `perturbations` | Boolean switches for `J2` through `J6`, `drag` and `SRP`. |
+| `isolation_days` | Set a positive duration to compare the active perturbations. The default is zero. |
+| `output` | Control `save_plot`, `show_plot`, `plot_path` and `energy_budget`. The default plot is `sentinel1a_orbit_v2.0.9.png`. Relative plot paths resolve from the working directory. Use `--no-plot` for terminal output only. |
+
+This example enables J2 and drag. Save it as `j2_drag.json` and run `python two_body_problem.py --config j2_drag.json`.
+
+```json
+{
+  "gravity_model": "zonal",
+  "atmosphere_model": "harris_priester",
+  "perturbations": {
+    "J2": true,
+    "J3": false,
+    "J4": false,
+    "J5": false,
+    "J6": false,
+    "drag": true,
+    "SRP": false
+  }
+}
+```
+
+For NRLMSIS 2.0 and the Sentinel-1A surfaces, install `pymsis` and set both model selectors and data paths. The two data paths are relative to the JSON file.
 
 ```json
 {
   "epoch_utc": "2023-07-31T22:59:42Z",
   "duration_days": 1,
-  "isolation_days": 0,
+  "atmosphere_model": "nrlmsis2",
+  "spacecraft_model": "sentinel1a",
   "space_weather_csv": "SW-All.csv",
   "sentinel1a_mass_history": "s1a.mhf"
 }
@@ -36,17 +68,18 @@ Install `pymsis` to enable NRLMSIS 2.0. For the combined model, save the followi
 
 ```bash
 python -m pip install pymsis
-python two_body_problem.py --config orbit.json --no-plot
+python two_body_problem.py --no-plot
 ```
 
 Download [SW-All.csv](https://celestrak.org/SpaceData/SW-All.csv) and the Sentinel-1A mass-history file listed under **Satellite Parameters for POD**. Each simulation uses its local weather file. An operational forecast requires an as-issued weather dataset with suitable forecast inputs for the full horizon. [CelesTrak data definitions](https://celestrak.org/SpaceData/SpaceWx-format.php) · [Sentinel-1 POD files](https://sentiwiki.copernicus.eu/web/s1-processing#S1Processing-SatelliteParametersforPOD)
 
 ## Reference comparison
 
-`validate_orbit.py` reproduces the baseline comparison for one file. `benchmark_orbit.py` compares the original force settings, MSIS alone, the spacecraft profile alone, and both together, using the same initial reference state, epochs, gravity and solver settings. It reports 3D position and velocity errors and radial, along-track and cross-track position RMSE. The initial reference state is excluded from all scores.
+`validate_orbit.py` compares one file against the baseline or against the force and solver settings supplied with `--config`. In either case it takes the start time, initial state and comparison samples from the reference file. `benchmark_orbit.py` compares the original force settings, MSIS alone, the spacecraft profile alone, and both together, using the same initial reference state, epochs, gravity and solver settings. It reports 3D position and velocity errors and radial, along-track and cross-track position RMSE. The initial reference state is excluded from all scores.
 
 ```bash
 python validate_orbit.py sentinel1a-reference.EOF --hours 24
+python validate_orbit.py sentinel1a-reference.EOF --hours 24 --config orbit_settings.json
 python benchmark_orbit.py references/*.EOF --space-weather SW-All.csv --mass-history s1a.mhf --csv benchmark.csv
 ```
 

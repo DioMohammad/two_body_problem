@@ -12,12 +12,17 @@ J2000_REFERENCE = datetime(2000, 1, 1, 12, tzinfo=timezone.utc)
 DEFAULT_EPOCH_UTC = datetime(2026, 3, 20, 12, tzinfo=timezone.utc)
 GRAVITY_MODELS = ("egm2008", "zonal")
 DEFAULT_GRAVITY_MODEL = "egm2008"
+ATMOSPHERE_MODELS = ("harris_priester", "nrlmsis2")
+SPACECRAFT_MODELS = ("constant", "sentinel1a")
+ZONAL_TERMS = ("J2", "J3", "J4", "J5", "J6")
 
 _DEFAULT_CONFIG = {
     "epoch_utc": DEFAULT_EPOCH_UTC.isoformat(),
     "duration_days": 30.0,
-    "isolation_days": 7.0,
+    "isolation_days": 0.0,
     "gravity_model": DEFAULT_GRAVITY_MODEL,
+    "atmosphere_model": "harris_priester",
+    "spacecraft_model": "constant",
     "space_weather_csv": "",
     "sentinel1a_mass_history": "",
     "orbit": {
@@ -36,8 +41,14 @@ _DEFAULT_CONFIG = {
         "C_R": 1.3,
         "P_SRP": 4.56e-6,
     },
-    "perturbations": dict.fromkeys(("J2", "J3", "J4", "J5", "J6", "drag", "SRP"), True),
+    "perturbations": dict.fromkeys((*ZONAL_TERMS, "drag", "SRP"), True),
     "solver": {"rtol": 1e-12, "atol": 1e-14},
+    "output": {
+        "save_plot": True,
+        "show_plot": True,
+        "plot_path": "sentinel1a_orbit_v2.0.9.png",
+        "energy_budget": False,
+    },
 }
 
 
@@ -89,14 +100,31 @@ def load_config(path=None, epoch_utc=None):
         for key in ("space_weather_csv", "sentinel1a_mass_history"):
             if config[key]:
                 config[key] = str(Path(path).resolve().parent / config[key])
-    zonal_keys = {"J2", "J3", "J4", "J5", "J6"}
-    legacy_switches = zonal_keys.intersection(overrides.get("perturbations", {}))
-    if "gravity_model" not in overrides and legacy_switches:
+    if "gravity_model" not in overrides and set(ZONAL_TERMS).intersection(overrides.get("perturbations", {})):
         config["gravity_model"] = "zonal"
-    if config["gravity_model"] not in GRAVITY_MODELS:
-        raise ValueError(f"gravity_model must be one of {', '.join(GRAVITY_MODELS)}.")
-    if config["gravity_model"] == "egm2008" and any(not config["perturbations"][key] for key in zonal_keys):
-        raise ValueError("Individual J2–J6 switches require gravity_model zonal.")
+    if "atmosphere_model" not in overrides and config["space_weather_csv"]:
+        config["atmosphere_model"] = "nrlmsis2"
+    if "spacecraft_model" not in overrides and config["sentinel1a_mass_history"]:
+        config["spacecraft_model"] = "sentinel1a"
+
+    for key, choices in (
+        ("gravity_model", GRAVITY_MODELS),
+        ("atmosphere_model", ATMOSPHERE_MODELS),
+        ("spacecraft_model", SPACECRAFT_MODELS),
+    ):
+        if config[key] not in choices:
+            raise ValueError(f"{key} must be one of {', '.join(choices)}.")
+
+    flags = config["perturbations"]
+    if config["gravity_model"] == "egm2008" and not all(flags[key] for key in ZONAL_TERMS):
+        raise ValueError('Set gravity_model to "zonal" to change individual J2–J6 switches.')
+    if flags["drag"] and config["atmosphere_model"] == "nrlmsis2" and not config["space_weather_csv"]:
+        raise ValueError("NRLMSIS 2.0 with drag enabled requires space_weather_csv.")
+    if (flags["drag"] or flags["SRP"]) and config["spacecraft_model"] == "sentinel1a":
+        if not config["sentinel1a_mass_history"]:
+            raise ValueError("The Sentinel-1A surface model requires sentinel1a_mass_history.")
+    if config["output"]["save_plot"] and not config["output"]["plot_path"].strip():
+        raise ValueError("output.plot_path must name a file when output.save_plot is true.")
     if epoch_utc is None:
         try:
             epoch_utc = datetime.fromisoformat(config["epoch_utc"].replace("Z", "+00:00"))
